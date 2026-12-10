@@ -127,6 +127,32 @@ export function skippedInvoicesMessage(
   );
 }
 
+/**
+ * The same notice after a year-wide search for the filtered numbers (ADR-0045).
+ *
+ * The claim is stronger than `skippedInvoicesMessage`'s and has to be, because
+ * the rows behind it are no longer the two masa the grid was showing: the whole
+ * year was asked for. `failedPeriods` keeps it honest — a masa the portal
+ * refused was never searched, so a number from it is unknown rather than absent,
+ * and saying "tidak ditemukan" about it would be a wrong answer the user acts on.
+ */
+export function sweptInvoicesMessage(
+  requestedCount: number,
+  missing: readonly string[],
+  failedPeriods: number,
+): string | null {
+  const notice = missingInvoicesNotice(
+    requestedCount,
+    missing,
+    "tidak ditemukan setelah seluruh masa pajak diambil dan akan dilewati",
+  );
+  if (!notice || failedPeriods <= 0) return notice;
+  return (
+    notice +
+    ` ${failedPeriods} masa gagal diambil, jadi nomor dari masa itu belum tentu tidak ada.`
+  );
+}
+
 /** How many failed download names the panel lists before summarizing the rest. */
 export const MAX_LISTED_FAILED_ITEMS = 8;
 

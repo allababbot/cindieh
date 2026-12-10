@@ -105,8 +105,12 @@ A withholding-page scrape that collects the grid rows without the bulk PDF downl
 _Avoid_: rows-only scrape, PDF-less scrape
 
 **No. Faktur filter**:
-The efaktur-only filter (toolbar toggle "No. Faktur" on the four e-invoice grids) that takes a list of invoice numbers — one per line, or comma/semicolon separated — and restricts which rows get PDF downloads, or which invoice numbers get a targeted scrape for XLSX/CSV export. Not available on withholding-slips or SPT pages. A requested number that matches nothing carries no row, so it is reported rather than silently dropped: in the panel after a targeted export, and in the pre-download dialog (or its own alert) before a bulk PDF run.
+The efaktur-only filter (toolbar toggle "No. Faktur" on the four e-invoice grids) that takes a list of invoice numbers — one per line, or comma/semicolon separated — and restricts which rows get PDF downloads, or which invoice numbers get a targeted scrape for XLSX/CSV export. Not available on withholding-slips or SPT pages. A requested number that matches nothing carries no row, so it is reported rather than silently dropped: in the panel after a targeted export, and in the pre-download dialog (or its own alert) before a bulk PDF run. Because the grid shows two masa while a pasted list can span a year, a PDF download for numbers the rows on hand do not carry sweeps the year first (a **Year-wide PDF search**, ADR-0045) and filters the whole year's rows; a number a complete year does not carry is reported skipped, and one from a masa that FAILED is reported unknown rather than absent.
 _Avoid_: invoice filter, multi-invoice filter
+
+**Year-wide PDF search**:
+The filtered **Bulk download** that cannot be answered by the two masa on screen, so it runs the **Period sweep** first and downloads from the whole year (ADR-0045). It is one Run with a PDF intent — no spreadsheet is written — whose completion hands the download back as a pending export that is already confirmed, so the count is disclosed once and a failed masa can never restart the sweep. It is skipped when the rows on hand already answer the filter or already cover the whole year.
+_Avoid_: PDF export, batch PDF
 
 **Run**:
 One operation on a grid — a Scrape, a bulk download, a targeted No. Faktur lookup, or the resume of a stopped sweep — from the moment the Wajib Pajak asks for it until it ends. A Run spans both worlds: the bridge gives it a `runId` that rides every message, the Scraper owns its cancellation and identity (ADR-0010), and the isolated world owns its outcome and what it still owes (ADR-0014, and ADR-0022 for what a stop does to those requests). One Run at a time per page; starting another cancels the first. A native download is not a Run: it carries no `runId`.

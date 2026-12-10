@@ -17,9 +17,13 @@ import { getMultiInvoiceNumbers } from "./ui-filters";
 import { postToScraper } from "./bridge";
 import { debugError, debugLog, debugWarn } from "./debug";
 import { getPreferences } from "./preferences";
-import { findMissingInvoices, skippedInvoicesMessage } from "./scrape-result";
-import { finishedPeriods, missingPeriods } from "./sweep";
-import { runLifecycle, type StopOptions } from "./run-lifecycle";
+import {
+  findMissingInvoices,
+  skippedInvoicesMessage,
+  sweptInvoicesMessage,
+} from "./scrape-result";
+import { failedPeriods, finishedPeriods, missingPeriods } from "./sweep";
+import { runLifecycle, type ExportFormat, type StopOptions } from "./run-lifecycle";
 import { shouldConfirmBulkDownload } from "../shared/extension-preferences";
 
 // ── Constants ────────────────────────────────────────
@@ -197,6 +201,33 @@ export function bulkDownloadConfirmMessage(count: number, skippedNotice?: string
 }
 
 /**
+ * What a PDF download scoped by the No. Faktur filter can be told about itself.
+ *
+ * A filtered list is not guaranteed to sit in the two masa the grid shows, so a
+ * download that cannot find the numbers in hand sweeps the year first
+ * (ADR-0045). The sweep's dialog is the download's disclosure, and these two
+ * facts travel from it to the download.
+ */
+export interface PdfDownloadOptions {
+  /**
+   * The confirmation was already answered — by the year-wide sweep's own dialog
+   * that this download follows. Its ≥10-file question would ask the same click
+   * twice, and the flag is also what keeps the sweep from starting again: a
+   * follow-up that reopened the sweep would retry a failed masa forever.
+   */
+  confirmed?: boolean;
+  /**
+   * Masa the sweep could not fetch. A requested number from one of them was
+   * never searched, which is a different answer from "not in Coretax".
+   */
+  failedPeriods?: number;
+}
+
+/** Shown when the filter names numbers but no row matches any of them. */
+export const PDF_FILTER_EMPTY_MESSAGE =
+  "Tidak ada faktur yang cocok dengan filter No. Faktur.\nKosongkan filter atau periksa nomor faktur.";
+
+/**
  * Start a bulk PDF download for the given rows: apply the No. Faktur filter,
  * confirm when the count is large, show the panel, and post START_PDF_DOWNLOAD.
  *
@@ -204,24 +235,42 @@ export function bulkDownloadConfirmMessage(count: number, skippedNotice?: string
  * the user cancelled the confirmation — so the caller can tell "nothing
  * started" from "running".
  */
-export function startPdfDownload(data: Record<string, unknown>[], deps: ActionDeps): boolean {
+export function startPdfDownload(
+  data: Record<string, unknown>[],
+  deps: ActionDeps,
+  options: PdfDownloadOptions = {},
+): boolean {
   const filtered = applyMultiInvoiceFilter(data, deps);
-  if (filtered.length === 0) {
-    globalThis.alert?.("Tidak ada faktur yang cocok dengan filter No. Faktur.\nKosongkan filter atau periksa nomor faktur.");
-    return false;
-  }
   // Numbers the filter asked for that no captured row carries: those files would
   // just be absent from the run. The panel switches to per-file progress the
   // moment the download starts, so a panel notice could not survive — this has
   // to ride the pre-download dialog, or an alert when the threshold means no
   // dialog appears at all.
   const requested = deps.isEfakturPage() ? deps.getMultiInvoiceNumbers() : [];
-  const skippedNotice = skippedInvoicesMessage(requested.length, findMissingInvoices(requested, data));
+  const skippedNotice = options.confirmed
+    ? // The rows came from a year-wide sweep, so the answer is about the year and
+      // has to name the masa the portal never delivered (ADR-0045).
+      sweptInvoicesMessage(requested.length, findMissingInvoices(requested, data), options.failedPeriods ?? 0)
+    : skippedInvoicesMessage(requested.length, findMissingInvoices(requested, data));
 
-  if (deps.shouldConfirmBulkDownload(filtered.length)) {
-    const confirmed = globalThis.confirm?.(bulkDownloadConfirmMessage(filtered.length, skippedNotice));
-    if (!confirmed) return false;
+  if (filtered.length === 0) {
+    // After a sweep the useful answer is the sweep's own: nothing matched, and
+    // here is what that means for the numbers the user asked for.
+    globalThis.alert?.(skippedNotice ?? PDF_FILTER_EMPTY_MESSAGE);
+    return false;
+  }
+
+  if (!options.confirmed) {
+    if (deps.shouldConfirmBulkDownload(filtered.length)) {
+      const confirmed = globalThis.confirm?.(bulkDownloadConfirmMessage(filtered.length, skippedNotice));
+      if (!confirmed) return false;
+    } else if (skippedNotice) {
+      globalThis.alert?.(skippedNotice);
+    }
   } else if (skippedNotice) {
+    // The count was disclosed by the sweep's dialog, but what it found is known
+    // only now, and it is the one thing a multi-minute run cannot put in the
+    // panel: the panel is about to be replaced by per-file progress.
     globalThis.alert?.(skippedNotice);
   }
   // Hand the request to the completion handler, which diffs it against the rows
@@ -301,22 +350,50 @@ export function batchConfirmMessage(resume?: { pending: number; finished: number
 }
 
 /**
- * Start a year-wide export: ONE Run that sweeps every tax period of the year.
+ * Body of the year-wide PDF search's confirmation (ADR-0045).
  *
- * Returns false when the flow did not start -- the page does not support it, a
- * run is already in flight, or the confirmation was declined -- so the caller
- * can tell "nothing started" from "running", exactly as startPdfDownload does.
- *
- * A declined confirmation leaves nothing behind: no Run is begun and nothing is
- * posted, because no completion would ever arrive to settle one.
- *
- * When the rows on hand are a STOPPED sweep, this is the resume: only the masa
- * that never finished are requested, the kept rows and their per-masa counts
- * stay in the Run (`begin("sweep-resume")`, ADR-0023), and nothing is thrown
- * away. A sweep whose union is already whole starts fresh instead, exactly as
- * it did before resuming existed.
+ * This is the same sweep as the menu's year export, started by a different
+ * click, so the dialog has to say the one thing that click does not: the PDFs it
+ * asked for may sit in a masa the grid is not showing, and finding them costs the
+ * whole year. It also states the file count up front, because the download that
+ * follows does not ask again (the sweep's dialog is its confirmation).
  */
-export function startBatchExport(deps: ActionDeps): boolean {
+export function pdfSweepConfirmMessage(
+  count: number,
+  resume?: { pending: number; finished: number },
+): string {
+  const found =
+    count === 1
+      ? "Nomor faktur yang Anda masukkan belum ada di data saat ini, jadi Cindieh mengambil seluruh 12 masa pajak untuk menemukannya, lalu mengunduh PDF-nya."
+      : `${count} nomor faktur yang Anda masukkan belum tentu ada di data saat ini, jadi Cindieh mengambil seluruh 12 masa pajak untuk menemukannya, lalu mengunduh PDF hingga ${count} faktur.`;
+  if (resume) {
+    return (
+      `Melanjutkan pencarian satu tahun: ${resume.finished} masa sudah tersimpan, ` +
+      `${resume.pending} masa tersisa akan diambil sebelum PDF diunduh.\n\n` +
+      `${found}\n\n` +
+      "Panel menampilkan progres per masa, dan proses bisa dihentikan kapan saja; " +
+      "berhenti lagi tidak menghilangkan masa yang sudah tersimpan.\n\n" +
+      "Lanjutkan?"
+    );
+  }
+  return (
+    `${found}\n\n` +
+    "Prosesnya bisa memakan waktu beberapa menit. Panel menampilkan progres per masa, " +
+    "dan proses bisa dihentikan kapan saja.\n\n" +
+    "Lanjutkan?"
+  );
+}
+
+/**
+ * Start a year-wide run: ONE Run that sweeps every tax period of the year.
+ *
+ * `purpose` is what the finished rows are FOR, and it decides the request the
+ * Run carries: the menu's year export writes the spreadsheet, while a filtered
+ * PDF download asks for rows only and downloads the matching PDFs itself when the
+ * sweep lands (ADR-0045). Nothing else differs — the guards, the resume and the
+ * posted message are one flow, so the two entries cannot drift.
+ */
+function startYearSweep(deps: ActionDeps, purpose: "xlsx" | "pdf"): boolean {
   if (!deps.isEfakturPage()) {
     globalThis.alert?.(
       "Ekspor satu tahun hanya tersedia di halaman e-Faktur: PPN Keluaran, PPN Masukan, atau Retur.",
@@ -342,18 +419,28 @@ export function startBatchExport(deps: ActionDeps): boolean {
       }
     : undefined;
 
-  if (!globalThis.confirm?.(batchConfirmMessage(resume))) return false;
+  const confirmMessage =
+    purpose === "pdf"
+      ? pdfSweepConfirmMessage(deps.getMultiInvoiceNumbers().length, resume)
+      : batchConfirmMessage(resume);
+  if (!globalThis.confirm?.(confirmMessage)) return false;
 
-  // The XLSX export is requested up front so the completed rows are written out
-  // without a second click; the batch is a data scrape, so it asks for rows only.
-  runLifecycle.request({ kind: "export", format: "xlsx" });
+  // What the finished rows are for, stated up front so the completion spends it
+  // without a second click: the XLSX export, or the PDFs the filter names. The
+  // PDF intent is CONFIMED — the dialog just answered for it, and a follow-up
+  // that reopened the sweep could never settle a masa the portal refuses.
+  runLifecycle.request(
+    purpose === "pdf"
+      ? { kind: "export", format: "pdf", confirmed: true }
+      : { kind: "export", format: "xlsx" },
+  );
   runLifecycle.begin(resuming ? "sweep-resume" : "scrape");
   deps.showPanel();
   deps.updatePanelProgress(0, 0, "0s", "Menangkap request dari Angular...");
   debugLog(
     resuming
-      ? `[Cindieh] resuming batch export over ${pending.length} periods`
-      : `[Cindieh] starting batch export over ${BATCH_MONTHS} periods`,
+      ? `[Cindieh] resuming ${purpose === "pdf" ? "PDF search" : "batch export"} over ${pending.length} periods`
+      : `[Cindieh] starting ${purpose === "pdf" ? "PDF search" : "batch export"} over ${BATCH_MONTHS} periods`,
   );
   deps.postToScraper({
     type: "START_SCRAPE",
@@ -368,12 +455,80 @@ export function startBatchExport(deps: ActionDeps): boolean {
 }
 
 /**
+ * Start a year-wide export: ONE Run that sweeps every tax period of the year.
+ *
+ * Returns false when the flow did not start -- the page does not support it, a
+ * run is already in flight, or the confirmation was declined -- so the caller
+ * can tell "nothing started" from "running", exactly as startPdfDownload does.
+ *
+ * A declined confirmation leaves nothing behind: no Run is begun and nothing is
+ * posted, because no completion would ever arrive to settle one.
+ *
+ * When the rows on hand are a STOPPED sweep, this is the resume: only the masa
+ * that never finished are requested, the kept rows and their per-masa counts
+ * stay in the Run (`begin("sweep-resume")`, ADR-0023), and nothing is thrown
+ * away. A sweep whose union is already whole starts fresh instead, exactly as
+ * it did before resuming existed.
+ */
+export function startBatchExport(deps: ActionDeps): boolean {
+  return startYearSweep(deps, "xlsx");
+}
+
+/**
+ * The filtered PDF download that has to look across the year (ADR-0045).
+ *
+ * Same Run and same resume as the menu's year export, asked for by the click
+ * that wants PDFs: the sweep finishes, and the completion's follow-up downloads
+ * the rows the No. Faktur filter names — no spreadsheet is written, because none
+ * was asked for.
+ */
+export function startPdfYearSweep(deps: ActionDeps): boolean {
+  return startYearSweep(deps, "pdf");
+}
+
+/**
+ * Whether a filtered PDF download needs the year first (ADR-0045).
+ *
+ * True when the filter names numbers the rows on hand do not carry AND the year
+ * those rows cover is not already whole. The three consequences are the point:
+ *
+ * - a completed year sweep downloads straight away, because a number it does not
+ *   carry really is absent from that year;
+ * - a stopped or partly failed one resumes only its missing masa, which is the
+ *   same resume the menu entry offers;
+ * - a grid holding only the two months it shows sweeps the rest instead of
+ *   reporting ten months of numbers as "not found".
+ */
+function pdfNeedsYearSweep(deps: ActionDeps): boolean {
+  if (!deps.isEfakturPage()) return false;
+  const requested = deps.getMultiInvoiceNumbers();
+  if (requested.length === 0) return false;
+  const held = runLifecycle.result();
+  if (held?.sweep && missingPeriods(held.sweep).length === 0) return false;
+  return findMissingInvoices(requested, held?.data ?? []).length > 0;
+}
+
+/**
+ * What a caller already knows about the export it is asking for.
+ *
+ * `confirmed` is the year-wide sweep's own dialog, arriving at the download it
+ * commissioned (ADR-0045). It says two things at once: the user has answered the
+ * download's confirmation, and the year has already been swept — so the PDF path
+ * must not sweep it again.
+ */
+export interface ExportActionOptions {
+  confirmed?: boolean;
+}
+
+/**
  * Common export action handler shared by XLSX, CSV, and PDF.
  *
  * - If already running: stops the run and reports the cancellation, true. The
  *   rows it had collected stay usable, but the requests it carried do not
  *   (ADR-0022): this is the same stop the toolbar and the stop key run, with
  *   the row drop left out.
+ * - A filtered PDF download whose numbers are not all in hand sweeps the year
+ *   first and comes back here as its own follow-up (ADR-0045).
  * - If data is available: exports immediately (PDF runs its filter +
  *   confirmation flow internally), returns true — or false when that flow
  *   declined it (no invoice matched the filter, or the user cancelled the
@@ -382,7 +537,11 @@ export function startBatchExport(deps: ActionDeps): boolean {
  *   true.
  * - Otherwise: records the pending format and starts a scrape, true.
  */
-export function handleExportAction(format: "xlsx" | "csv" | "pdf", deps: ActionDeps): boolean {
+export function handleExportAction(
+  format: ExportFormat,
+  deps: ActionDeps,
+  options: ExportActionOptions = {},
+): boolean {
   if (runLifecycle.isRunning()) {
     // The same stop the toolbar button and the stop key run, with the row drop
     // left out: the stopped run emits no completion, so everything it owed dies
@@ -394,13 +553,25 @@ export function handleExportAction(format: "xlsx" | "csv" | "pdf", deps: ActionD
     return true;
   }
 
+  // A filtered PDF download is the one export that cannot be answered by the
+  // rows on hand alone: the grid shows two masa, the pasted list can span
+  // twelve (ADR-0045). The sweep comes back through this same function with
+  // `confirmed`, which is what stops it from starting another one.
+  if (format === "pdf" && !options.confirmed && pdfNeedsYearSweep(deps)) {
+    return startPdfYearSweep(deps);
+  }
+
   const result = runLifecycle.result();
   if (result) {
     // PDF runs its own filtering + confirmation flow, and it reports whether it
     // actually started (nothing matched the filter, or the confirmation was
     // cancelled). Propagate that instead of reporting success unconditionally.
     if (format === "pdf") {
-      return startPdfDownload(result.data, deps);
+      const failedMasa = options.confirmed && result.sweep ? failedPeriods(result.sweep).length : 0;
+      return startPdfDownload(result.data, deps, {
+        confirmed: options.confirmed,
+        failedPeriods: failedMasa,
+      });
     }
 
     const exportData: ExportData = {

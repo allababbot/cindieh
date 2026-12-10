@@ -341,7 +341,9 @@ function applyReport(report: RunReport): void {
   for (const step of report.followUp) {
     if (step.kind === "compare") runPendingCompare();
     else if (step.kind === "check") runPendingCheck();
-    else handleExportAction(step.format, actionDeps);
+    // A confirmed export is a year sweep spending the download its own dialog
+    // already commissioned (ADR-0045): it must not sweep again.
+    else handleExportAction(step.format, actionDeps, { confirmed: step.confirmed });
   }
 }
 

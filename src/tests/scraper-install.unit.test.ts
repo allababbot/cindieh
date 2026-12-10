@@ -92,6 +92,31 @@ describe("the MAIN world's install wiring", () => {
     fire("message", { source: win, origin: ORIGIN, data: { direction: "FROM_CONTENT", token: TOKEN, ...data } });
   }
 
+  /**
+   * Drive the patched XHR once, the way the portal does: a grid request whose
+   * response carries rows. This is the only way a request gets captured.
+   */
+  function captureGridRequest(): void {
+    const listeners: Array<() => void> = [];
+    const xhr = Object.create(xhrPrototype) as Record<string, unknown>;
+    xhr.addEventListener = (type: string, fn: () => void) => {
+      if (type === "load") listeners.push(fn);
+    };
+    xhr.responseText = JSON.stringify({
+      Payload: { Data: [{ RecordId: 1, TaxInvoiceNumber: "INV-001" }] },
+    });
+    (xhr.open as (method: string, url: string) => void).call(
+      xhr,
+      "POST",
+      `${ORIGIN}/api/outputinvoice/list`,
+    );
+    (xhr.send as (body: string) => void).call(
+      xhr,
+      JSON.stringify({ First: 0, Rows: 10, SortField: "", SortOrder: "", Filters: [] }),
+    );
+    for (const listener of listeners) listener();
+  }
+
   beforeEach(() => {
     doc = stubFakeDom().doc;
     mountTokenScript();
@@ -103,6 +128,10 @@ describe("the MAIN world's install wiring", () => {
     anchorPrototype = makeAnchorPrototype();
     setFetchCalls = 0;
     installedFetch = win.fetch;
+    // The page-source readers default to the ambient `location`, the way they
+    // do in the MAIN world; without it a captured grid request cannot be
+    // attributed to a page and the capture path throws instead of recording.
+    vi.stubGlobal("location", { href: PAGE, origin: ORIGIN });
 
     env = {
       document: doc as unknown as Document,
@@ -200,6 +229,22 @@ describe("the MAIN world's install wiring", () => {
     expect(messages).toHaveLength(1);
     expect(messages[0]).toMatchObject({ type: "SCRAPE_ERROR", runId: 42, direction: "FROM_PAGE" });
     expect(String(messages[0].message)).toContain("Tidak ada data request yang tersimpan");
+  });
+
+  it("keeps the captured grid request, so a bulk PDF reuses it instead of failing", () => {
+    // The capture is stored in exactly ONE place, and it is not the scrape: a
+    // scrape waits for a fresh capture, while a bulk PDF (and a targeted lookup)
+    // reuses the stored one. When that store was dropped in a refactor, every
+    // Unduh PDF answered "Tidak ada data request yang tersimpan" while scraping
+    // kept working, which is why this is driven through the real XHR patch.
+    installScraper(env);
+    captureGridRequest();
+    messages.length = 0;
+
+    send({ type: "START_PDF_DOWNLOAD", runId: 11, data: [] });
+
+    expect(messages.filter((msg) => msg.type === "SCRAPE_ERROR")).toEqual([]);
+    expect(messages[0]).toMatchObject({ type: "SCRAPE_PROGRESS", runId: 11 });
   });
 
   it("patches the page through the handles it was given", () => {

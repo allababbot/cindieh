@@ -433,14 +433,20 @@ describe("handleExportAction — multi-invoice filter", () => {
 
   it("does NOT use SCRAPE_BY_INVOICES for pdf format (skips filter)", () => {
     const deps = makeDeps({ getMultiInvoiceNumbers: vi.fn(() => ["INV-001"]) });
+    vi.stubGlobal("confirm", vi.fn(() => false));
+    try {
+      handleExportAction("pdf", deps);
 
-    handleExportAction("pdf", deps);
-
-    // pdf bypasses the multi-invoice check; should fall through to startScrape
-    expect(deps.postToScraper).not.toHaveBeenCalledWith(
-      expect.objectContaining({ type: "SCRAPE_BY_INVOICES" }),
-    );
-    expect(deps.postToScraper).toHaveBeenCalledWith({ type: "START_SCRAPE" });
+      // pdf bypasses the multi-invoice check entirely: the numbers are used to
+      // FILTER the rows, not to ask the portal for each one. With the year search
+      // declined nothing starts at all (ADR-0045).
+      expect(deps.postToScraper).not.toHaveBeenCalledWith(
+        expect.objectContaining({ type: "SCRAPE_BY_INVOICES" }),
+      );
+      expect(deps.postToScraper).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does NOT use SCRAPE_BY_INVOICES on non-efaktur pages (e.g. withholding slips)", () => {

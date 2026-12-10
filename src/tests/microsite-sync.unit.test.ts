@@ -859,8 +859,10 @@ describe("microsite — feature tabs", () => {
     for (const attr of ["aria-selected", "aria-controls", "aria-labelledby", "tabpanel"]) {
       expect(micrositeJs, `microsite.js no longer sets ${attr}`).toContain(attr);
     }
-    // aria-hidden must never wrap something that can still take focus.
-    expect(micrositeJs).toMatch(/aria-hidden.*\n\s*.*tabIndex = -1/);
+    // aria-hidden must never wrap something that can still take focus. The
+    // pairwise `\r?\n` matters: this file is read from disk, and a Windows
+    // checkout stores it with CRLF.
+    expect(micrositeJs).toMatch(/aria-hidden[^\n]*\r?\n\s*[^\n]*tabIndex = -1/);
   });
 });
 

@@ -13,6 +13,7 @@ import {
   scrapeErrorMessage,
   skippedInvoicesMessage,
   stoppedSweepMessage,
+  sweptInvoicesMessage,
   truncatedResultNotice,
 } from "../content/scrape-result";
 import { sweepOf } from "../content/sweep";
@@ -354,6 +355,24 @@ describe("missing-invoice reporting", () => {
     );
     expect(skippedInvoicesMessage(20, ["A", "B", "C", "D", "E", "F"])).toContain("(+1 nomor lain)");
     expect(skippedInvoicesMessage(3, [])).toBeNull();
+  });
+
+  it("phrases the year-wide variant around the sweep that answered it", () => {
+    expect(sweptInvoicesMessage(20, ["040-002"], 0)).toBe(
+      "1 dari 20 nomor faktur tidak ditemukan setelah seluruh masa pajak diambil dan akan dilewati: 040-002.",
+    );
+    expect(sweptInvoicesMessage(3, [], 0)).toBeNull();
+  });
+
+  it("keeps a failed masa as an unknown rather than calling its numbers absent", () => {
+    // The month was never fetched: a number from it may exist. Saying "not found"
+    // would be a wrong answer the user acts on (ADR-0045).
+    const notice = sweptInvoicesMessage(20, ["040-002"], 1);
+    expect(notice).toBe(
+      "1 dari 20 nomor faktur tidak ditemukan setelah seluruh masa pajak diambil dan akan dilewati: 040-002. " +
+        "1 masa gagal diambil, jadi nomor dari masa itu belum tentu tidak ada.",
+    );
+    expect(sweptInvoicesMessage(20, ["A"], 2)).toContain("2 masa gagal diambil");
   });
 });
 

@@ -490,6 +490,14 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     inferSource: (url) => inferCapturedSource(url),
     invoiceRowMap,
     onCaptured: (captured) => {
+      // Store the grid request itself: `START_PDF_DOWNLOAD` and
+      // `SCRAPE_BY_INVOICES` REUSE it instead of asking the portal again, and
+      // this handler is the only place it is ever set. Losing this line does not
+      // fail loudly — both flows simply announce "Tidak ada data request yang
+      // tersimpan" and stop, while a scrape (which waits for a fresh capture)
+      // keeps working, so `scraper-install.unit.test.ts` pins it.
+      lastCaptured = captured;
+      lastCapturedTime = Date.now();
       // An empty response to a Reference prefix search ends the search with a
       // one-shot not-found notice — no wide-match retry (ADR-0012).
       const referenceFilter = filterState[REFERENCE_FIELD];

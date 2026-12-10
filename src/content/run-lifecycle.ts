@@ -56,9 +56,20 @@ export interface RunResult {
   sweep?: Sweep;
 }
 
-/** Something the Wajib Pajak asked for before the grid data existed. */
+/** The formats an export can be requested in. */
+export type ExportFormat = "xlsx" | "csv" | "pdf";
+
+/**
+ * Something the Wajib Pajak asked for before the grid data existed.
+ *
+ * `confirmed` says the user already approved this export in a dialog that
+ * described it: a No. Faktur PDF whose numbers had to be found by sweeping the
+ * year is confirmed by the sweep's own dialog, which is also the download's
+ * (main-actions.ts). A follow-up carrying it must not ask a second time — the
+ * two dialogs would be one click.
+ */
 export type RunIntent =
-  | { kind: "export"; format: "xlsx" | "csv" | "pdf" }
+  | { kind: "export"; format: ExportFormat; confirmed?: boolean }
   | { kind: "compare" }
   | { kind: "check" };
 
@@ -66,7 +77,7 @@ export type RunIntent =
 export type FollowUp =
   | { kind: "compare" }
   | { kind: "check" }
-  | { kind: "export"; format: "xlsx" | "csv" | "pdf" };
+  | { kind: "export"; format: ExportFormat; confirmed?: boolean };
 
 /**
  * Requested No. Faktur numbers that no returned row carried.
@@ -193,7 +204,7 @@ export interface RunLifecycle {
    * resend, which must repeat the original request's intent when the first
    * message reached the page before the Scraper did.
    */
-  pendingExport(): "xlsx" | "csv" | "pdf" | null;
+  pendingExport(): ExportFormat | null;
 
   /**
    * Record the No. Faktur numbers this Run was asked for. Called only once a
@@ -269,6 +280,9 @@ export interface RunLifecycle {
 
 // ── Implementation ─────────────────────────────────────
 
+/** The export a Run owes, as the completion hands it to the caller. */
+type PendingExport = Extract<RunIntent, { kind: "export" }>;
+
 interface RunState {
   isRunning: boolean;
   /**
@@ -280,7 +294,12 @@ interface RunState {
    * ends badly (see `stop`).
    */
   resumingSweep: boolean;
-  pendingExportFormat: "xlsx" | "csv" | "pdf" | null;
+  /**
+   * The export this Run owes, and whether the user already confirmed it. The
+   * flag rides along so the follow-up knows a dialog has been answered for it
+   * (see RunIntent).
+   */
+  pendingExport: PendingExport | null;
   pendingCompare: boolean;
   pendingCheck: boolean;
   requestedInvoices: string[];
@@ -296,7 +315,7 @@ function freshState(): RunState {
   return {
     isRunning: false,
     resumingSweep: false,
-    pendingExportFormat: null,
+    pendingExport: null,
     pendingCompare: false,
     pendingCheck: false,
     requestedInvoices: [],
@@ -324,8 +343,8 @@ export function createRunLifecycle(): RunLifecycle {
     const dropped: RunIntent["kind"][] = [];
     if (state.pendingCompare) dropped.push("compare");
     if (state.pendingCheck) dropped.push("check");
-    if (state.pendingExportFormat) dropped.push("export");
-    state.pendingExportFormat = null;
+    if (state.pendingExport) dropped.push("export");
+    state.pendingExport = null;
     state.pendingCompare = false;
     state.pendingCheck = false;
     state.requestedInvoices = [];
@@ -515,9 +534,16 @@ export function createRunLifecycle(): RunLifecycle {
       state.pendingCheck = false;
       followUp.push({ kind: "check" });
     }
-    if (state.pendingExportFormat) {
-      followUp.push({ kind: "export", format: state.pendingExportFormat });
-      state.pendingExportFormat = null;
+    if (state.pendingExport) {
+      const pending = state.pendingExport;
+      state.pendingExport = null;
+      // The flag is only carried when it was set: an ordinary export is spent
+      // without one, and its follow-up still asks its own questions.
+      followUp.push(
+        pending.confirmed
+          ? { kind: "export", format: pending.format, confirmed: true }
+          : { kind: "export", format: pending.format },
+      );
     }
 
     return { kind: "accepted", followUp, shortfall };
@@ -597,15 +623,21 @@ export function createRunLifecycle(): RunLifecycle {
     },
 
     request(intent) {
-      if (intent.kind === "export") state.pendingExportFormat = intent.format;
+      if (intent.kind === "export") {
+        state.pendingExport = {
+          kind: "export",
+          format: intent.format,
+          confirmed: intent.confirmed,
+        };
+      }
       if (intent.kind === "compare") state.pendingCompare = true;
       if (intent.kind === "check") state.pendingCheck = true;
     },
 
-    pendingExport: () => state.pendingExportFormat,
+    pendingExport: () => state.pendingExport?.format ?? null,
 
     cancelPending(kind) {
-      if (kind === "export") state.pendingExportFormat = null;
+      if (kind === "export") state.pendingExport = null;
       if (kind === "compare") state.pendingCompare = false;
       if (kind === "check") state.pendingCheck = false;
     },
