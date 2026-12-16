@@ -42,8 +42,10 @@ describe("createBridge — token generation and messaging", () => {
     expect(b.isCurrentRunMessage({ type: "SCRAPE_COMPLETE" })).toBe(false);
     expect(b.isCurrentRunMessage({ type: "INJECTED_READY" })).toBe(true);
     expect(b.isCurrentRunMessage({ type: "DOWNLOAD_PDF_ITEM" })).toBe(true);
-    // Unscoped too: the reference-search miss report is not a scrape operation.
-    expect(b.isCurrentRunMessage({ type: "REFERENCE_SEARCH_NOT_FOUND" })).toBe(true);
+    // Unscoped too: the reference-search reports are not scrape operations.
+    expect(b.isCurrentRunMessage({ type: "REFERENCE_SEARCH_PROGRESS" })).toBe(true);
+    expect(b.isCurrentRunMessage({ type: "REFERENCE_SEARCH_READY" })).toBe(true);
+    expect(b.isCurrentRunMessage({ type: "REFERENCE_SEARCH_ERROR" })).toBe(true);
   });
 
   it("admits the stopped Run's salvage report, and nothing else under its id", () => {

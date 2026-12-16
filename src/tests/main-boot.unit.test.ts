@@ -547,10 +547,9 @@ describe("main boot — the switch while the page is open", () => {
 
 // ── Reference search ──────────────────────────────────
 
-// The one half of the measured fix (tools/README.md, 24 Sep 2026) that remains
-// after ADR-0012: the search asks for the fast prefix mode, and when the
-// scraper reports that the prefix found nothing, the panel says so and the
-// search stops — no wide-match retry click.
+// The search itself moved to the MAIN world (ADR-0046): this world only
+// starts it, reports progress/results in the panel, and clicks the portal's
+// Cari button once the MAIN world says the answer is ready to display.
 
 describe("main boot — reference search", () => {
   /** Open the output-tax page with the extension on, and land a portal Cari button. */
@@ -567,57 +566,123 @@ describe("main boot — reference search", () => {
     return { env, cari };
   }
 
-  it("sends the fast prefix mode from the grid filter and from the comparer event", async () => {
-    const { env } = await bootOutputTax();
+  it("starts the MAIN-world search from the grid filter and from the comparer event, without clicking Cari yet", async () => {
+    const { env, cari } = await bootOutputTax();
 
     env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: " ee-0300 " } });
     env.fireDoc("ch:search-reference", { detail: { reference: "ee-0301" } });
 
-    const filters = env.messages.filter((m) => m.data.type === "SET_SERVER_FILTER");
-    expect(filters.map((m) => m.data)).toEqual([
-      // Trimmed and uppercased: the server's Reference filter is case-sensitive.
-      expect.objectContaining({ field: "Reference", value: "EE-0300", matchMode: "startswith" }),
-      expect.objectContaining({ field: "Reference", value: "EE-0301", matchMode: "startswith" }),
-    ]);
+    const starts = env.messages.filter((m) => m.data.type === "START_REFERENCE_SEARCH");
+    expect(starts.map((m) => m.data.value)).toEqual(["EE-0300", "EE-0301"]);
+    // Nothing displays until the MAIN world reports ready: clicking now
+    // would show the unfiltered grid under a "searching" panel line.
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).not.toHaveBeenCalled();
   });
 
-  it("reports not found in the panel and does not search again when the prefix match is empty", async () => {
+  it("clicks Cari and reports the count when the search is ready (client result)", async () => {
     const { env, cari } = await bootOutputTax();
 
     env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "EE-0300" } });
-    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
-    expect(cari.click).toHaveBeenCalledTimes(1);
-
     env.fire("message", {
       source: env.win,
       origin: PORTAL_ORIGIN,
       data: {
-        type: "REFERENCE_SEARCH_NOT_FOUND",
+        type: "REFERENCE_SEARCH_READY",
         value: "EE-0300",
+        mode: "client",
+        count: 2,
+        scanned: 3,
+        truncated: false,
         direction: "FROM_PAGE",
         token: env.token(),
       },
     });
 
-    // The search ends with the miss report: the empty grid already rendered,
-    // and nothing asks the portal to run the minutes-long wide match.
-    expect(env.doc.getElementById("ch-f-status")!.textContent).toContain('tidak ditemukan');
+    expect(env.doc.getElementById("ch-f-status")!.textContent).toContain("2 baris");
     vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
     expect(cari.click).toHaveBeenCalledTimes(1);
-    expect(env.messages.filter((m) => m.data.type === "SET_SERVER_FILTER")).toHaveLength(1);
   });
 
-  it("ignores a not-found notice with the wrong token", async () => {
+  it("reports progress while scanning, and not found on a zero-count ready", async () => {
+    const { env, cari } = await bootOutputTax();
+    const fromPage = (data: Record<string, unknown>) =>
+      env.fire("message", {
+        source: env.win,
+        origin: PORTAL_ORIGIN,
+        data: { ...data, direction: "FROM_PAGE", token: env.token() },
+      });
+
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "EE-0300" } });
+    fromPage({ type: "REFERENCE_SEARCH_PROGRESS", value: "EE-0300", scanned: 500 });
+    expect(env.doc.getElementById("ch-f-status")!.textContent).toContain("500 baris diperiksa");
+    expect(cari.click).not.toHaveBeenCalled();
+
+    fromPage({
+      type: "REFERENCE_SEARCH_READY",
+      value: "EE-0300",
+      mode: "client",
+      count: 0,
+      scanned: 3,
+      truncated: false,
+    });
+    expect(env.doc.getElementById("ch-f-status")!.textContent).toContain("tidak ditemukan");
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a search error in the panel without clicking Cari", async () => {
+    const { env, cari } = await bootOutputTax();
+
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "EE-0300" } });
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_ERROR",
+        value: "EE-0300",
+        message: "Data grid belum tersedia.",
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+
+    expect(env.doc.getElementById("ch-f-status")!.textContent).toContain("belum tersedia");
+    expect(cari.click).not.toHaveBeenCalled();
+  });
+
+  it("ignores a ready report with the wrong token", async () => {
     const { env, cari } = await bootOutputTax();
 
     env.fire("message", {
       source: env.win,
       origin: PORTAL_ORIGIN,
-      data: { type: "REFERENCE_SEARCH_NOT_FOUND", value: "EE-0300", direction: "FROM_PAGE", token: "spoofed" },
+      data: {
+        type: "REFERENCE_SEARCH_READY",
+        value: "EE-0300",
+        mode: "client",
+        count: 1,
+        scanned: 1,
+        truncated: false,
+        direction: "FROM_PAGE",
+        token: "spoofed",
+      },
     });
     vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
 
     expect(cari.click).not.toHaveBeenCalled();
+  });
+
+  it("clears straight through to the portal search when the box is emptied", async () => {
+    const { env, cari } = await bootOutputTax();
+
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "  " } });
+
+    const starts = env.messages.filter((m) => m.data.type === "START_REFERENCE_SEARCH");
+    expect(starts.map((m) => m.data.value)).toEqual([""]);
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1675,7 +1740,7 @@ describe("main boot — the in-page event seam", () => {
       }),
     ).not.toThrow();
 
-    fromPage(env, { type: "REFERENCE_SEARCH_NOT_FOUND", value: "EE-0300", runId });
+    fromPage(env, { type: "REFERENCE_SEARCH_READY", value: "EE-0300", mode: "client", count: 0, scanned: 1, truncated: false, runId });
     expect(status(env)).toContain("EE-0300");
   });
 

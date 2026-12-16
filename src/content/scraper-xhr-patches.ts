@@ -28,8 +28,15 @@ import {
   filterEntry as gridFilterEntry,
   filterName,
   filtersKeyOf,
+  parseGridBody,
   type GridFilter,
 } from "./grid-request";
+import {
+  filterGridPayloadObject,
+  gridPageRequestOf,
+  referenceSearchScopeOf,
+  type GridPageRequest,
+} from "./reference-search";
 import { prepareNativeDownloadXhr, type PdfDownloadSession } from "./scraper-pdf";
 
 /** Filter state owned by the scraper, read fresh on every send(). */
@@ -62,8 +69,21 @@ export interface XhrPatchesDeps {
   invoiceRowMap: Map<string, Record<string, unknown>>;
   /** Called once per captured grid response, after the row map is rebuilt. */
   onCaptured: (captured: CapturedRequest) => void;
+  /**
+   * The client-side reference result to serve instead of the server's
+   * page (ADR-0046), or null outside one. Read fresh at send() (to arm
+   * the request) and at readyState 4 (to rewrite its response), so a
+   * superseded search stops being served between the two.
+   */
+  getReferenceSearchCache?: () => ReferenceRewriteSource | null;
   /** Records a filter-injection failure — `debugError` in production. */
   logError: (message: string, error: unknown) => void;
+}
+
+/** The matches + scope a rewritten grid response is served from (reference-search-run.ts owns the search that fills it). */
+export interface ReferenceRewriteSource {
+  matches: readonly Record<string, unknown>[];
+  scope: string;
 }
 
 export interface XhrPatches {
@@ -141,6 +161,79 @@ export function isRowsPayload(
   return Array.isArray((response as { Payload?: { Data?: unknown } } | null)?.Payload?.Data);
 }
 
+/**
+ * Serve one armed portal grid request from a client-side reference
+ * result instead of the server's page (ADR-0046).
+ *
+ * The arming happened in send(): the request is a portal (non-bulk)
+ * grid request on the scanned scope, and `__referencePage` carries
+ * the pagination it asked for. This runs from the open()-time
+ * `readystatechange` listener — before the portal's own reader,
+ * whichever event it uses — and spends the arm exactly once, so a
+ * reused XHR can never serve a stale page. The response accessors
+ * are redefined on the instance, the same sabotage shape the native
+ * download uses (scraper-pdf.ts): the genuine request still went to
+ * the server and its status/body shape are preserved, only `Data`
+ * and the totals become the matches.
+ */
+export function rewriteReferenceGridResponse(
+  xhr: InterceptedXHR,
+  source: ReferenceRewriteSource,
+  page: GridPageRequest,
+): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(xhr.responseText);
+  } catch {
+    return false;
+  }
+  const filtered = filterGridPayloadObject(parsed, source.matches, page);
+  if (!filtered) return false;
+  const filteredText = JSON.stringify(filtered);
+  let originalResponse: unknown;
+  try {
+    originalResponse = xhr.response;
+  } catch {
+    originalResponse = undefined;
+  }
+  try {
+    Object.defineProperty(xhr, "responseText", {
+      get: () => filteredText,
+      configurable: true,
+    });
+    Object.defineProperty(xhr, "response", {
+      get: () => (originalResponse !== null && typeof originalResponse === "object" ? filtered : filteredText),
+      configurable: true,
+    });
+  } catch {
+    // Redefinition can fail on a non-configurable accessor; the
+    // portal then reads the server page it asked for, untouched.
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Wire the rewrite reader onto an XHR at open() time, before the
+ * portal registers its own. Inert until send() arms the request
+ * (see `rewriteReferenceGridResponse`), so it costs one no-op
+ * readyState check on every other request.
+ */
+export function wireReferenceRewriteListener(
+  xhr: { addEventListener(type: string, listener: (evt?: unknown) => void): void },
+  getCache: () => ReferenceRewriteSource | null,
+): void {
+  xhr.addEventListener("readystatechange", function (this: InterceptedXHR) {
+    if (this.readyState !== 4) return;
+    const armed = this.__referencePage;
+    if (!armed) return;
+    this.__referencePage = undefined;
+    const cache = getCache();
+    if (!cache) return;
+    rewriteReferenceGridResponse(this, cache, armed);
+  });
+}
+
 /** True when a body carries the paginated grid shape the scraper targets. */
 export function isPaginatedGridBody(body: string): boolean {
   try {
@@ -163,6 +256,7 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
     inferSource,
     invoiceRowMap,
     onCaptured,
+    getReferenceSearchCache,
     logError,
   } = deps;
 
@@ -194,6 +288,12 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
         if (this.__url?.includes(DOWNLOAD_ENDPOINT)) {
           wireNativeDownloadListener(this);
         }
+        // The reference-result rewrite reader (ADR-0046), armed in
+        // send() only for a portal grid request on the scanned scope.
+        // Registered on every XHR and inert until armed, so the
+        // ordering guarantee above holds without knowing at open()
+        // whether this request will be a grid page.
+        wireReferenceRewriteListener(this, () => getReferenceSearchCache?.() ?? null);
         return result;
       };
 
@@ -239,6 +339,22 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
             );
           } catch (e) {
             logError("Cindieh [Scraper]: Filter injection failed", e);
+          }
+        }
+
+        // 1b. Arm the reference rewrite for a portal grid request on
+        // the scanned scope (ADR-0046). Extension-owned requests are
+        // never armed: the probe and the scan read the server's real
+        // pages, and rewriting them would feed the scan its own
+        // matches. A scope mismatch (the masa filters moved since
+        // the scan) leaves the request to the portal untouched.
+        if (isTargetApi && typeof finalBody === "string" && !this.__isCindiehBulk) {
+          const referenceCache = getReferenceSearchCache?.();
+          if (referenceCache) {
+            const parsedBody = parseGridBody(finalBody);
+            if (parsedBody && referenceSearchScopeOf(parsedBody) === referenceCache.scope) {
+              this.__referencePage = gridPageRequestOf(parsedBody);
+            }
           }
         }
 

@@ -82,7 +82,7 @@ import {
   setPreferences,
 } from "./preferences";
 import { mirrorPacingToPageWorld } from "./page-pacing";
-import { REFERENCE_FAST_MATCH_MODE, REFERENCE_FIELD } from "./reference-search";
+import { normalizeReferenceSearchValue } from "./reference-search";
 import { publishCompletion, SHOW_PANEL_REQUEST_KEY } from "./completion-notice";
 import {
   createActionDeps,
@@ -442,12 +442,34 @@ const pageMessageDispatcher = createMessageDispatcher({
       );
     },
 
-    REFERENCE_SEARCH_NOT_FOUND: (msg) => {
-      // The prefix match is the only match (ADR-0012): when it comes back
-      // empty the search simply stops — no widening retry, no extra request.
-      // The portal grid keeps the empty result it already rendered.
-      debugLog("Reference prefix search found no rows for", msg.value);
-      updatePanelStatus(`Referensi "${String(msg.value)}" tidak ditemukan.`);
+    REFERENCE_SEARCH_PROGRESS: (msg) => {
+      updatePanelStatus(
+        `Mencari Referensi "${msg.value}"... ${msg.scanned} baris diperiksa.`,
+      );
+    },
+
+    REFERENCE_SEARCH_READY: (msg) => {
+      // The search has its answer: ask the portal grid to show it. In
+      // `equals` mode the server filter the MAIN world left in place
+      // does the showing; in `client` mode the scanned matches are
+      // served into that same request (ADR-0046). A zero count is a
+      // miss the grid shows as an empty result, not a stale page.
+      triggerSearch();
+      if (msg.count === 0) {
+        updatePanelStatus(`Referensi "${msg.value}" tidak ditemukan.`);
+      } else if (msg.mode === "client") {
+        updatePanelStatus(
+          msg.truncated
+            ? `Referensi "${msg.value}": ${msg.count} baris ditemukan, tetapi pencarian berhenti setelah ${msg.scanned} baris diperiksa (batas pencarian). Hasil mungkin belum lengkap — persempit dengan memilih masa pajak.`
+            : `Referensi "${msg.value}": ${msg.count} baris ditemukan.`,
+        );
+      } else {
+        updatePanelStatus(`Referensi "${msg.value}" ditemukan.`);
+      }
+    },
+
+    REFERENCE_SEARCH_ERROR: (msg) => {
+      updatePanelStatus(String(msg.message));
     },
   }, isAcceptedPageMessage),
 });
@@ -456,24 +478,24 @@ window.addEventListener("message", (event) => pageMessageDispatcher.handle(event
 // ── Grid Filter Event ───────────────────────────────
 
 /**
- * Run a reference search: set the server filter, then let the portal render the
- * result.
+ * Run a reference search.
  *
- * The prefix match is the only match mode (ADR-0012): when it returns nothing,
- * the panel reports the miss and the search stops. The value is uppercased
- * because the server's Reference filter is case-sensitive.
+ * The search itself lives in the MAIN world (ADR-0046): the server no
+ * longer answers a prefix match on Referensi, so it probes with an
+ * exact match and otherwise scans the shown scope on the client.
+ * This world only starts it, reports what it says in the panel, and —
+ * once it is ready — clicks the portal's search button so the grid
+ * shows the answer. Clearing the box is the one case that goes
+ * straight to the click: the MAIN world has dropped its filter and
+ * cache, and the portal reloads unfiltered.
  */
 function searchReference(value: string): void {
-  postToScraper({
-    type: "SET_SERVER_FILTER",
-    field: REFERENCE_FIELD,
-    value: value.trim().toUpperCase(),
-    matchMode: REFERENCE_FAST_MATCH_MODE,
-  });
+  const normalized = normalizeReferenceSearchValue(value);
+  postToScraper({ type: "START_REFERENCE_SEARCH", value: normalized });
 
-  // Reference search is independent of scraping: just set the filter and
-  // click the Coretax search button so the table renders the result.
-  triggerSearch();
+  if (normalized === "") {
+    triggerSearch();
+  }
 }
 
 document.addEventListener("keyup", (e: KeyboardEvent) => {

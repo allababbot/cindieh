@@ -5,6 +5,8 @@ Skrip console yang ditempel di DevTools untuk menjawab pertanyaan tentang **port
 | Skrip | Pertanyaan yang dijawab | Status |
 |---|---|---|
 | [`reference-search-diagnostic.js`](reference-search-diagnostic.js) | Kenapa pencarian referensi ≤ 6 karakter instan tapi > 6 karakter sangat lambat — lambatnya di server DJP atau di ekstensi/portal? | Sudah dijalankan 24 Sep 2026, hasilnya jadi dasar ADR-0012 |
+| [`reference-matchmode-diagnostic.js`](reference-matchmode-diagnostic.js) | **Fase 1.** Setelah portal diperbarui, pencarian Referensi hanya menemukan baris bila kode **lengkap** diketik ("B5-0102/12/26"); awalan ("B5", "B5-0102") mengembalikan 0 baris. Ejaan `MatchMode` mana yang masih dihormati server sebagai pencocokan awalan, dan apakah bentuk entri filternya berubah? | **Sudah dijalankan 10 Des 2026** — `equals` + kode lengkap 1 baris; **ketiga ejaan mode awalan x ketiga bentuk entri = 0 baris**. Kosakata mode awalan hilang dari server (lihat [hasil fase 1](#hasil-fase-1-10-desember-2026)) |
+| [`reference-prefix-diagnostic.js`](reference-prefix-diagnostic.js) | **Fase 2.** Masih adakah jalan **satu request** yang mencocokkan awalan (wildcard `%` / `*`, mode `like`, `contains`, atau bentuk `Value` berupa list seperti filter masa di ADR-0043)? Dan apa yang dikirim **filter kolom milik portal sendiri** untuk awalan yang sama? | **Belum dijalankan** — ditulis 10 Des 2026 setelah fase 1 menutup dugaan ejaan mode (lihat [Diagnostik Jalur Prefix Referensi](#diagnostik-jalur-prefix-referensi)) |
 | [`masa-batch-diagnostic.js`](masa-batch-diagnostic.js) | Apakah fitur **ekspor satu tahun sekaligus** (batch lintas masa pajak) mungkin di portal, atau terhalang batas portal? Apakah batas halaman server bisa memotong data secara senyap? Filter apa yang dipakai tiap grid, dan apakah penjaga sweep menerima permintaannya? | Dijalankan Okt 2026 di keempat grid e-Faktur PPN — hasilnya menentukan ADR-0018, ADR-0019, dan ADR-0043. Fase 1b mencetak **verdict penjaga sweep** per grid (`__cindiehMasaDiag.jalankan([1, 2])` atau `__cindiehMasaDiag.verdictFilter()`); **pilih satu masa dulu** di filter portal, lalu jalankan, lalu isi barisnya di tabel **Pengukuran filter per grid** di bawah — itulah satu-satunya cara sebuah grid bisa disapu (ADR-0019) |
 
 ---
@@ -252,3 +254,162 @@ __cindiehRefDiag.pulihkan()   // lepas semua patch skrip ini dari halaman
 - Belasan request, selalu berurutan (tidak pernah paralel), jeda antar request dari `CONFIG.jedaMs` (default 700 ms).
 - `Rows` request uji mengikuti `CONFIG.rows` (default 10, sama dengan grid portal). `cariReferensi()` memakai 100 (batas maksimum opsi UI portal) — bukan di atas batas di [RATE_LIMITING.md](../RATE_LIMITING.md).
 - Hanya membaca data milik sesi login pengguna sendiri.
+
+---
+
+## Diagnostik Mode Filter Referensi (fase 1)
+
+Skrip: [`reference-matchmode-diagnostic.js`](reference-matchmode-diagnostic.js). Sudah dijalankan; hasilnya ada di [bawah](#hasil-fase-1-10-desember-2026).
+
+### Pertanyaan yang dijawab
+
+Laporan pengguna di portal Coretax yang **sudah diperbarui** (Des 2026): pencarian Referensi lewat Cindieh hanya menemukan baris bila kode **lengkap** diketik, mis. `B5-0102/12/26`. Awalan seperti `B5` atau `B5-0102` mengembalikan 0 baris — dan panel lalu berkata "tidak ditemukan".
+
+Gejala itu persis **pencocokan persis**, padahal ekstensi mengirim `MatchMode: "startswith"`. Dua sebab yang mungkin, dan keduanya diukur di sini:
+
+| # | Dugaan | Kenapa masuk akal |
+|---|---|---|
+| **A** | Kosakata `MatchMode` berubah | Ekstensi mengirim `"startswith"` (huruf kecil, gaya Kendo). Portalnya PrimeNG — kelas DOM-nya `p-column-filter`, `p-inputtext`, `pi pi-search` — dan PrimeNG menamai mode itu `"startsWith"`. Backend baru yang mem-parse nama mode secara ketat akan melihat nama yang tidak dikenalnya, lalu diam-diam jatuh ke pencocokan persis. |
+| **B** | Bentuk entri filter berubah | Ekstensi menulis `{ CaseSensitive: false, AsString: false }`; entri milik portal sendiri membawa `{ CaseSensitive: true }` (kadang tanpa `AsString`). Kalau backend baru mulai menghormati salah satu properti itu untuk kolom teks, hasilnya bisa persis juga. |
+
+Skrip menyapu **3 bentuk entri x 3 ejaan mode awalan** pada satu awalan pendek, dan memakai `equals` + kode **lengkap** sebagai kontrol — kombinasi yang menurut laporan masih bekerja. Tanpa kontrol yang hidup, tabel sapuan tidak bisa ditafsirkan (0 baris bisa berarti "referensinya memang tidak ada"), dan skrip menyatakan itu dengan jelas.
+
+`contains` sengaja tidak diuji (bisa > 1 menit pada data yang sama, ADR-0012) dan tetap bukan kandidat perbaikan.
+
+### Hasil fase 1 (10 Desember 2026)
+
+Halaman e-Faktur PPN Keluaran, sesi pengguna sendiri, satu nilai acuan yang benar-benar ada di grid:
+
+| Uji (API terisolasi, iframe bersih) | Hasil |
+|---|---|
+| `equals` + kode **lengkap** (kontrol) | **1 baris** — endpoint, sesi, dan field `Reference` semuanya masih benar |
+| `startsWith` x {ekstensi, portal, AsString:true} | **0 baris** |
+| `startswith` x {ekstensi, portal, AsString:true} | **0 baris** |
+| `StartsWith` x {ekstensi, portal, AsString:true} | **0 baris** |
+
+Kesimpulan yang bisa dipertanggungjawabkan:
+
+1. **Bukan bentuk entri, dan bukan salah eja.** Sembilan kombinasi diuji; bentuk entri milik portal sendiri (`CaseSensitive: true`) pun 0 baris untuk awalan, jadi `CaseSensitive`/`AsString` bukan penyebabnya.
+2. **0 baris itu sendiri bukti bahwa filternya DIEVALUASI.** Kalau server mengabaikan entri yang tidak dikenalnya, hasilnya akan sama dengan kontrol — 1 baris. Nol berarti nama mode itu dikenali sebagai sesuatu, tidak dipetakan ke pencocokan awalan, lalu gagal-tertutup. Jadi kosakata `MatchMode` untuk awalan **tidak lagi ada**; ini bukan soal cara Cindieh mengirim.
+3. **Karena itu perbaikannya bukan mengganti `REFERENCE_FAST_MATCH_MODE` ke ejaan lain.** Yang tersisa dua kemungkinan, dan keduanya diukur oleh fase 2: (a) masih ada bentuk nilai lain yang dicocokkan sebagai awalan (wildcard di dalam nilai, mode lain, atau `Value` berupa list seperti filter masa di ADR-0043), atau (b) jalur prefix di server benar-benar hilang, sehingga pencocokan awalan harus dilakukan di sisi klien.
+
+### Cara pakai
+
+1. Buka grid e-Faktur PPN Keluaran (atau PPN Masukan) di portal, pastikan tabelnya sudah pernah tampil.
+2. (Opsional) isi `CONFIG.referensi` dengan kode **lengkap** yang Anda tahu ada di grid. Kosong = skrip mengambilnya sendiri dari baris pertama setelah filter dikosongkan.
+3. DevTools → Console → tempel seluruh isi skrip → Enter.
+4. Skrip mengosongkan kolom **Cari Referensi** Cindieh satu kali lalu menekan Enter (grid reload sekali) untuk mengambil template request dan satu baris acuan. Setelah itu halaman tidak diubah lagi.
+5. Tunggu blok **KESIMPULAN**.
+
+```
+__cindiehRefMode.jalankan()    // ulangi seluruh pengukuran
+__cindiehRefMode.hasil         // data mentah (JSON)
+__cindiehRefMode.rekomendasi   // putusan: { mode, bentuk, entri, ... } atau null
+__cindiehRefMode.pulihkan()    // lepas semua patch skrip
+```
+
+### Cara membaca KESIMPULAN
+
+- Kolom **baris** = `Payload.Data.length` (bukan `TotalRecords`, yang mengikuti `Rows` permintaan). Kolom **cocok** = setiap baris yang punya `Reference` benar-benar diawali nilai uji; satu baris dengan Reference lain membatalkannya, karena itu tanda filternya tidak diterapkan.
+- **Ada kombinasi yang menang** → blok itu mencetak dua baris, `REFERENCE_FAST_MATCH_MODE = "..."` dan bentuk entri JSON-nya. Ia juga menyebut **penyebabnya**: ejaan mode saja, bentuk entri saja, atau keduanya.
+- **Kontrol hidup, tapi tidak ada awalan yang cocok** → mode/ejaan bukan penyebabnya; makna kolom `Reference` kemungkinan berubah (server membandingkan pada field lain, atau nilai tersimpan berbeda dari yang tampil). Langkah berikutnya ada di blok itu: rekam body request filter kolom milik portal sendiri, karena entri itulah yang mendefinisikan field dan mode yang dihormati server.
+
+### Setelah hasilnya ada (fase 1 — sudah dijalankan)
+
+Hasil fase 1 menutup langkah 1 dan 2 di bawah: **bukan** nama mode yang perlu diganti, dan ADR-0012 belum berubah. Yang berlaku sekarang bagian fase 2.
+
+1. ~~`REFERENCE_FAST_MATCH_MODE` diganti nilai terukur~~ — tidak berlaku: sembilan kombinasi ejaan x bentuk entri semuanya 0 baris untuk awalan, jadi tidak ada nilai yang bisa dipakai dari kosakata lama.
+2. ~~Tabel hasil diisi, ADR-0012 diamendemen~~ — tabelnya sudah ada di atas; amendemen menunggu keputusan fase 2, karena yang berubah mungkin bukan mode melainkan jalurnya.
+3. Kalau jumlah request per pencarian berubah (mis. perlu menyaring di sisi klien), [RATE_LIMITING.md](../RATE_LIMITING.md) ikut diperbarui — **sudah dilakukan** di ADR-0046: probe `equals` 1 request, lalu pindai scope sisi klien maks. 20.000 baris berurutan, +1 request tampil portal.
+4. Jalankan ulang pemeriksaan manual di AGENTS.md (kolom toolbar dan kolom grid di kedua grid PPN, plus klik-ganda Pengecekan) dengan awalan pendek.
+
+### Hasil fase 2 (10 Desember 2026)
+
+Halaman e-Faktur PPN Keluaran, sesi pengguna sendiri, acuan `B4-0015/12/26` (awalan `B4-001`), request uji via iframe bersih (tidak melewati patch Cindieh). Bagian ?filter kolom milik portal? dilewati karena portal tidak punya filter kolom Referensi.
+
+| Kandidat | Mode | Value | Baris | Kelas | ms |
+|---|---|---|---:|---|---:|
+| kontrol (kode lengkap) | `equals` | `"B4-0015/12/26"` | **1** | PERSIS | 5671 |
+| tanpa bendera | `startsWith` | `"B4-001"` | 0 | KOSONG | 86 |
+| tanpa bendera (kecil) | `startswith` | `"B4-001"` | 0 | KOSONG | 74 |
+| wildcard `%` | `equals` | `"B4-001%"` | 0 | KOSONG | 125 |
+| wildcard `*` | `equals` | `"B4-001*"` | 0 | KOSONG | 91 |
+| `like` | `like` | `"B4-001"` | 0 | KOSONG | 116 |
+| `contains` | `contains` | `"B4-001"` | 0 | KOSONG | 68 |
+| list + contains | `contains` | `["B4-001"]` | 0 | KOSONG | 137 |
+| list + startswith | `startswith` | `["B4-001"]` | 0 | KOSONG | 69 |
+
+Kesimpulan yang bisa dipertanggungjawabkan:
+
+1. **Tidak ada jalur server-side untuk pencocokan awalan.** Kontrol hidup (endpoint/sesi/field `Reference` benar), tapi semua 8 kandidat awalan mengembalikan 0 baris ? termasuk `startsWith`/`startswith` tanpa bendera, wildcard `%`/`*`, `like`, `contains`, dan bentuk nilai list (gaya ADR-0043).
+2. **Server kini efektif hanya mendukung pencocokan persis (`equals`) pada field `Reference`.** `contains` pun mengembalikan 0 baris cepat (68 ms), bukan lambat/banyak ? jadi mode itu tidak lagi berfungsi sebagai pencocokan teks pada field ini. Ini konsisten dengan laporan pengguna: kode lengkap ketemu, awalan tidak.
+3. **Implikasi ke Cindieh (sudah diterapkan, ADR-0046):** `REFERENCE_FAST_MATCH_MODE = "startswith"` tidak lagi mencocokkan awalan. Pencarian sekarang: probe `equals` (kode lengkap tetap 1 request server), lalu bila meleset, pindai sisi klien atas scope yang sedang ditampilkan grid — halaman 500 baris berurutan dengan jeda yang sama, maks. 20.000 baris — dan hasil pindai disajikan ke dalam request tampil portal sendiri. Anggaran request-nya tertulis eksplisit di [RATE_LIMITING.md](../RATE_LIMITING.md).
+
+### Kepatuhan
+
+- 13 request uji tetap (3 kontrol + 9 sapuan + 1 konfirmasi), selalu berurutan, jeda `CONFIG.jedaMs` (bawaan 700 ms, tidak pernah di bawah 500 ms).
+- `Rows` request uji mengikuti `CONFIG.rows` (10, sama dengan grid portal).
+- Request uji dikirim dari iframe same-origin yang bersih, jadi tidak melewati patch Cindieh: yang diukur murni server DJP.
+- Header `Authorization`/`Cookie` dipakai ulang untuk request uji tetapi tidak pernah dicetak. Hanya data milik sesi login pengguna sendiri.
+
+---
+
+## Diagnostik Jalur Prefix Referensi
+
+Skrip: [`reference-prefix-diagnostic.js`](reference-prefix-diagnostic.js). **Belum dijalankan** — ini lanjutan fase 1, yang sudah menutup dugaan ejaan mode.
+
+### Pertanyaan yang dijawab
+
+Fase 1 membuktikan `MatchMode` awalan tidak dihormati lagi (`startsWith`, `startswith`, `StartsWith` x 3 bentuk entri = 0 baris, sementara `equals` + kode lengkap = 1 baris). Pertanyaan yang tersisa: **masih adakah jalan SATU REQUEST untuk awalan?**
+
+| # | Kandidat | Kenapa diuji |
+|---|---|---|
+| 1-2 | `startsWith` / `startswith` **tanpa bendera** (`CaseSensitive`/`AsString` tidak dikirim, entri `{}`) | Fase 1 selalu mengirim bendera tambahan. Ini celah yang fase 1 belum tutup: backend yang mem-deserialisasi secara ketat bisa menolak properti yang tidak dikenalnya. |
+| 3-4 | `Value` + wildcard: `"B5-0102%"` dan `"B5-0102*"` dengan `MatchMode: "equals"` | Kalau backend menerjemahkan nilai ke `LIKE`, wildcard di dalam nilai memberi awalan tanpa mode khusus — satu request, cepat. |
+| 5 | `MatchMode: "like"` | Ejaan SQL lain yang mungkin dikenali server baru. |
+| 6 | `MatchMode: "contains"` | Satu-satunya mode tekstual yang terbukti pernah bekerja. **Diukur dengan batas waktu 20 detik**, karena pada data yang sama mode ini dulu pernah 0,2 detik dan pernah 96,9 detik (ADR-0011). Kalau backend baru membuatnya cepat, ini perbaikan satu baris. |
+| 7-8 | `Value` berupa **list**: `["B5-0102"]` dengan `contains` dan `startswith` | Tiga dari empat grid e-Faktur sudah mengirim `TaxInvoicePeriod` sebagai list dengan `contains` (ADR-0043). Kalau kosakata baru portal berbasis list, filter teks mungkin ikut. |
+| kontrol | `equals` + kode **lengkap** | Harus > 0 baris. Tanpa kontrol hidup, sapuan tidak bisa ditafsirkan. |
+
+Lalu bagian opsional: **kebenaran tanah**. Skrip *bisa* meminta Anda mengetik awalan yang sama di **filter kolom Referensi milik portal sendiri** (ikon corong di header kolom) untuk merekam body request yang portal kirim. Tapi pada portal Coretax saat ini kolom Referensi **tidak punya filter** (itulah alasan Cindieh menambahkan fitur pencarian Referensi) ? jadi bagian ini biasanya dilewati dengan `__cindiehRefPrefix.lanjut()`. Sapuan 8 kandidat otomatis tetap jalan dan itulah bukti yang dipakai.
+
+### Cara pakai
+
+1. Buka grid e-Faktur PPN Keluaran (atau PPN Masukan) di portal, pastikan tabelnya sudah pernah tampil.
+2. DevTools → Console → tempel seluruh isi skrip → Enter.
+3. Skrip menjalankan kontrol + 8 kandidat (± 10 detik, satu kandidat bisa berhenti di batas 20 detik), lalu **berhenti dan meminta Anda mengetik** di filter kolom Referensi milik portal. Lakukan itu; skrip menunggu sampai `CONFIG.tungguPortalMs` (3 menit).
+4. Tunggu blok **KESIMPULAN**.
+
+```
+__cindiehRefPrefix.jalankan()   // ulangi seluruh pengukuran
+__cindiehRefPrefix.lanjut()     // lewati bagian "ketik di filter portal"
+__cindiehRefPrefix.portal       // entri filter yang dikirim portal sendiri
+__cindiehRefPrefix.hasil        // data mentah (JSON)
+__cindiehRefPrefix.rekomendasi  // putusan: { jalur, mode, nilai, entri, ... } atau null
+__cindiehRefPrefix.pulihkan()   // lepas semua patch skrip
+```
+
+### Cara membaca KESIMPULAN
+
+Kolom **kelas** adalah inti tabel, bukan jumlah barisnya:
+
+| Kelas | Artinya |
+|---|---|
+| `PERSIS` | semua `Reference` sama dengan nilai — pencocokan persis |
+| `AWALAN` | semua `Reference` diawali nilai — **inilah yang dicari** |
+| `MENGANDUNG` | semua `Reference` memuat nilai tetapi tidak semuanya diawali — `contains`, bukan awalan |
+| `TIDAK_COCOK` | ada baris yang tidak memuat nilai sama sekali — filternya diabaikan server |
+| `KOSONG` | 0 baris untuk nilai itu |
+
+- **Ada baris `AWALAN` di sapuan** → putusan `satu-request`; blok itu mencetak entri filter yang harus dikirim `grid-request.ts`. Perbaikannya kecil dan tidak menambah request.
+- **Hanya `MENGANDUNG` yang hidup** → `contains` masih bekerja tetapi hasilnya bukan awalan, dan dulu bisa 96 detik. Blok itu menyatakan bahwa memakainya sebagai jalur utama mengembalikan tunggu yang dihapus ADR-0012.
+- **Filter portal sendiri mengirim entri yang `AWALAN`** → putusan `tiru-portal`; tiru entri itu **persis** (nama properti, mode, bendera tambahan). Ini kombinasi yang terbukti bekerja di portal yang sudah diperbarui.
+- **Filter portal sendiri tidak mengirim request** (atau 0 baris juga) → jalur prefix di server memang hilang. Satu-satunya cara mempertahankan pencarian awalan adalah **menyaring di sisi klien**: ambil baris dengan filter masa/tahun saja, lalu cocokkan awalan sendiri. Itu bukan satu request, jadi anggaran request di `RATE_LIMITING.md` harus dihitung ulang sebelum diputuskan — **sudah diputuskan dan diterapkan di ADR-0046** (probe `equals`, lalu pindai scope maks. 20.000 baris berurutan).
+
+### Kepatuhan
+
+- 9 request uji tetap (1 kontrol + 8 kandidat) + 1 putar-ulang body portal, selalu berurutan, jeda `CONFIG.jedaMs` (bawaan 700 ms, tidak pernah di bawah 500 ms).
+- `Rows` request uji mengikuti `CONFIG.rows` (10, sama dengan grid portal).
+- Setiap request uji punya batas waktu sendiri (`CONFIG.timeoutMs`, 20 detik), jadi satu kandidat yang lambat tidak menyandera skrip.
+- Request uji dikirim dari iframe same-origin yang bersih, jadi tidak melewati patch Cindieh: yang diukur murni server DJP.
+- Header `Authorization`/`Cookie` dipakai ulang untuk request uji tetapi tidak pernah dicetak. Hanya data milik sesi login pengguna sendiri.

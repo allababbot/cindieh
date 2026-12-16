@@ -5,8 +5,9 @@
 // `location`, `window`, `XMLHttpRequest.prototype`,
 // `HTMLAnchorElement.prototype` and `fetch` directly. Every decision
 // inside it — the per-run context that binds a message to one runId
-// and one page, what RESET_SCRAPER clears, the not-found latch, the
-// teardown that restores each patch on its own — could therefore only
+// and one page, what RESET_SCRAPER clears, the reference search it
+// binds to the page, the teardown that restores each patch on its
+// own — could therefore only
 // be exercised by stubbing the whole page, which is why it carried the
 // repo's lowest coverage (ADR-0038).
 //
@@ -36,8 +37,11 @@ import {
   startScraping,
   startPdfDownload,
   scrapeByInvoices,
+  scrapePaginated,
+  getPaginateConfig,
 } from "./scraper-actions";
-import type { ScraperContext } from "./scraper-context";
+import { makeXhrRequestPage } from "./scraper-xhr";
+import type { OrchestrationContext, ScraperContext } from "./scraper-context";
 import { interceptRequest as makeInterceptRequest } from "./scraper-intercept";
 import {
   buildPdfDownloadMessage,
@@ -51,7 +55,8 @@ import { createXhrPatches, type FilterState } from "./scraper-xhr-patches";
 import { createMessageDispatcher, type MessageEventLike } from "./postmessage-guard";
 import { createScrapeRuns } from "./scraper-run";
 import { readPacingFromPageWorld } from "./page-pacing";
-import { REFERENCE_FIELD, REFERENCE_FAST_MATCH_MODE } from "./reference-search";
+import { REFERENCE_EXACT_MATCH_MODE, REFERENCE_FIELD } from "./reference-search";
+import { createReferenceSearch, type ReferenceSearchHandle } from "./reference-search-run";
 
 /**
  * Everything the install wiring needs from the page it is installing into.
@@ -143,6 +148,13 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
 
   const runs = createScrapeRuns();
 
+  // The client-side reference search (ADR-0046), created further down
+  // once the filter state it writes to exists. Declared here so the
+  // run machinery above can cancel it the moment a Run starts; null
+  // only until that assignment, which completes before any message
+  // can be dispatched.
+  let referenceSearch: ReferenceSearchHandle | null = null;
+
   // ── Shared scraper context ─────────────────────────
   // Passed to action functions so they don't need to close over
   // this function's mutable variables directly.
@@ -193,6 +205,11 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     if (!Number.isSafeInteger(msg.runId) || (msg.runId as number) <= 0) return;
     const run = runs.start(msg.runId as number);
     if (!run) return;
+    // A Run and a reference scan fetch the same grid: the scan stops
+    // and its served result goes with it (ADR-0046). The exact filter
+    // a probe hit left behind is NOT cleared here — a Run started
+    // from a grid filtered to one reference still scrapes that grid.
+    referenceSearch?.cancel();
     const page = location.href;
     const isCurrent = () => run.isCurrent() && location.href === page;
     const runCtx: ScraperContext = {
@@ -249,6 +266,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         // into the new page. Resets running flags, captured request cache,
         // filter state, and pending capture subscribers.
         runs.cancel();
+        referenceSearch?.cancel();
         lastCaptured = null;
         lastCapturedTime = 0;
         captureSubscribers.length = 0;
@@ -304,8 +322,6 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
           // Invalidate cache when filter changes to ensure a fresh request
           lastCaptured = null;
           lastCapturedTime = 0;
-          // A new search re-arms the not-found latch below (ADR-0012).
-          reportedMisses.delete(field);
           filterState[field] = {
             value,
             // Arrays are identity lookups (No. Faktur); a string takes the
@@ -319,6 +335,13 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         } else {
           delete filterState[field];
         }
+      },
+
+      START_REFERENCE_SEARCH: (msg) => {
+        const value = typeof msg.value === "string" ? msg.value : "";
+        void referenceSearch?.start(value).catch((err: unknown) => {
+          debugError("Reference search failed", err);
+        });
       },
 
       CLEAR_FILTERS: (msg) => {
@@ -463,11 +486,60 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
 
   const filterState: FilterState = {};
   const captureSubscribers: ((req: CapturedRequest) => void)[] = [];
-  // Fields whose empty prefix response already sent a not-found notice; each
-  // new SET_SERVER_FILTER re-arms it, so one search reports at most once.
-  const reportedMisses = new Set<string>();
   let lastCaptured: CapturedRequest | null = null;
   let lastCapturedTime = 0;
+
+  // ── Client-side reference search (ADR-0046) ──────────────────────────────
+  // The orchestration lives in reference-search-run.ts; what is bound
+  // here is only the page-world work it needs: a grid template
+  // (interceptRequest, the capture wait every scrape also uses), one
+  // exact-match probe request, and the scope fetch — the paginated
+  // loop itself, with its progress sink translated so the panel is
+  // told about a search, never about a scrape that is not running.
+  referenceSearch = createReferenceSearch({
+    waitForTemplate: async (isCancelled) => {
+      try {
+        const controller = new AbortController();
+        const watcher = setInterval(() => {
+          if (isCancelled()) controller.abort();
+        }, 250);
+        try {
+          return await makeInterceptRequest({ ...ctx, signal: controller.signal });
+        } catch {
+          return null;
+        } finally {
+          clearInterval(watcher);
+        }
+      } catch {
+        return null;
+      }
+    },
+    probeExact: async (template) => {
+      const page = await makeXhrRequestPage(template, { First: 0, Rows: 10 }, TIMEOUT);
+      return page.rows.length > 0;
+    },
+    fetchScopeRows: async (template, isCancelled, onProgress) => {
+      const step = getPaginateConfig(template.source, readPacingFromPageWorld()).step;
+      const refCtx: OrchestrationContext = {
+        ...ctx,
+        isStopRequested: isCancelled,
+        sendToContent: (message) => {
+          if (message.type === "SCRAPE_PROGRESS") onProgress(message.total);
+        },
+      };
+      const result = await scrapePaginated(template, step, refCtx);
+      return result.allData;
+    },
+    setExactFilter: (value) => {
+      if (value) {
+        filterState[REFERENCE_FIELD] = { value, matchMode: REFERENCE_EXACT_MATCH_MODE };
+      } else {
+        delete filterState[REFERENCE_FIELD];
+      }
+    },
+    isBusy: () => runs.isRunning(),
+    emit: sendToContent,
+  });
 
   // ── XHR prototype patches (P2/P3/P4) ───────────────
   // The three patch bodies live in the extracted, testable module
@@ -489,6 +561,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     getPageSource: () => getPageExportSource(),
     inferSource: (url) => inferCapturedSource(url),
     invoiceRowMap,
+    getReferenceSearchCache: () => referenceSearch?.cache() ?? null,
     onCaptured: (captured) => {
       // Store the grid request itself: `START_PDF_DOWNLOAD` and
       // `SCRAPE_BY_INVOICES` REUSE it instead of asking the portal again, and
@@ -498,22 +571,6 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
       // keeps working, so `scraper-install.unit.test.ts` pins it.
       lastCaptured = captured;
       lastCapturedTime = Date.now();
-      // An empty response to a Reference prefix search ends the search with a
-      // one-shot not-found notice — no wide-match retry (ADR-0012).
-      const referenceFilter = filterState[REFERENCE_FIELD];
-      if (
-        !runs.isRunning() &&
-        referenceFilter &&
-        !reportedMisses.has(REFERENCE_FIELD) &&
-        referenceFilter.matchMode === REFERENCE_FAST_MATCH_MODE &&
-        typeof referenceFilter.value === "string" &&
-        referenceFilter.value !== "" &&
-        captured.initialData.length === 0
-      ) {
-        reportedMisses.add(REFERENCE_FIELD);
-        debugLog("Reference prefix search found no rows");
-        sendToContent({ type: "REFERENCE_SEARCH_NOT_FOUND", value: referenceFilter.value });
-      }
       // Capture subscribers are one-shot: taken, then drained.
       const subs = [...captureSubscribers];
       captureSubscribers.length = 0;

@@ -246,12 +246,6 @@ async function bootWithoutMarker() {
   return { doc, messages };
 }
 
-/** The filter entries of the most recent grid request the page sent. */
-function sentFilters(env: Awaited<ReturnType<typeof bootScraper>>): Record<string, unknown>[] {
-  const body = JSON.parse(String(env.sendCalls.at(-1)?.body)) as { filters?: Record<string, unknown>[] };
-  return body.filters ?? [];
-}
-
 beforeEach(() => {
   // The PDF session arms a 5s auto-reset timer; keep it inert.
   vi.useFakeTimers();
@@ -328,7 +322,9 @@ describe("scraper boot — wiring through the real prototypes", () => {
 
     const grid = new env.FakeXhr();
     env.callOpen(grid, GRID_URL);
-    expect(grid.listenerTypes()).toEqual([]);
+    // The reference-rewrite reader (ADR-0046) is wired on grid requests
+    // too: inert until send() arms it for a scanned scope.
+    expect(grid.listenerTypes()).toEqual(["readystatechange"]);
   });
 
   it("applies a filter sent over the bridge to the next grid request", async () => {
@@ -351,43 +347,7 @@ describe("scraper boot — wiring through the real prototypes", () => {
     ]);
   });
 
-  it("reports a miss and stops when the reference prefix search returns nothing", async () => {
-    const env = await bootScraper();
-
-    env.dispatchFromContent({
-      type: "SET_SERVER_FILTER",
-      field: "Reference",
-      value: "EE-0300",
-      matchMode: "startswith",
-    });
-
-    // The prefix search, and the server found nothing.
-    const grid = new env.FakeXhr();
-    env.callOpen(grid, GRID_URL);
-    env.callSend(grid, JSON.stringify({ First: 0, Rows: 10 }));
-    grid.responseText = JSON.stringify({ Payload: { Data: [] } });
-    grid.fire("load");
-
-    expect(sentFilters(env)[0]).toMatchObject({
-      PropertyName: "Reference",
-      Value: "EE-0300",
-      MatchMode: "startswith",
-    });
-    expect(env.messages.find((m) => m.type === "REFERENCE_SEARCH_NOT_FOUND")).toMatchObject({
-      value: "EE-0300",
-      direction: "FROM_PAGE",
-      token: TOKEN,
-    });
-
-    // The search ends there: the stored filter keeps the prefix mode it was
-    // set with (ADR-0012), so a later request still carries startswith.
-    const retry = new env.FakeXhr();
-    env.callOpen(retry, GRID_URL);
-    env.callSend(retry, JSON.stringify({ First: 0, Rows: 10 }));
-    expect(sentFilters(env)[0]).toMatchObject({ MatchMode: "startswith" });
-  });
-
-  it("emits the not-found notice exactly once per empty search, never when rows came back", async () => {
+  it("sends no reference report for a legacy server filter, rows or none (ADR-0046)", async () => {
     const env = await bootScraper();
     env.dispatchFromContent({
       type: "SET_SERVER_FILTER",
@@ -404,12 +364,105 @@ describe("scraper boot — wiring through the real prototypes", () => {
       grid.fire("load");
     };
 
-    capture([ROW]); // the prefix match was enough — no notice
-    expect(env.messages.filter((m) => m.type === "REFERENCE_SEARCH_NOT_FOUND")).toHaveLength(0);
+    // The old one-shot miss latch is gone with the server prefix mode:
+    // a legacy filter is still injected verbatim, but no report follows.
+    capture([ROW]);
+    capture([]);
+    capture([]);
+    expect(env.messages.filter((m) => String(m.type).startsWith("REFERENCE_SEARCH"))).toHaveLength(0);
+  });
 
-    capture([]); // empty → the search stops with a miss report
-    capture([]); // a later empty capture must not repeat the notice
-    expect(env.messages.filter((m) => m.type === "REFERENCE_SEARCH_NOT_FOUND")).toHaveLength(1);
+  it("probes equals, scans the scope on the client, and serves the matches into the portal grid (ADR-0046)", async () => {
+    const env = await bootScraper();
+
+    const masaBody = {
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00712", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    };
+
+    // A portal grid load first, so a template exists for the search.
+    const template = new env.FakeXhr();
+    env.callOpen(template, GRID_URL);
+    env.callSend(template, JSON.stringify(masaBody));
+    template.responseText = JSON.stringify({ Payload: { Data: [ROW] } });
+    template.fire("load");
+
+    const until = async (pred: () => boolean): Promise<void> => {
+      for (let i = 0; i < 60; i++) {
+        if (pred()) return;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      throw new Error("condition not met");
+    };
+    const respondToLatest = (data: unknown[]): void => {
+      const xhr = env.instances.at(-1) as unknown as {
+        responseText: string;
+        onload: (() => void) | null;
+        fire: (type: string) => void;
+      };
+      xhr.responseText = JSON.stringify({ Payload: { Data: data } });
+      xhr.onload?.();
+      xhr.fire("load");
+    };
+
+    const instancesBefore = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-030" });
+
+    // 1. The probe: one extension request carrying the exact filter.
+    await until(() => env.instances.length > instancesBefore);
+    const probeBody = JSON.parse(String(env.sendCalls.at(-1)?.body)) as {
+      Filters?: Record<string, unknown>[];
+      filters?: Record<string, unknown>[];
+    };
+    expect(probeBody.Filters ?? probeBody.filters).toContainEqual(
+      expect.objectContaining({ PropertyName: "Reference", Value: "EE-030", MatchMode: "equals" }),
+    );
+
+    // The server has no such exact reference — the client scan runs.
+    respondToLatest([]);
+    await until(() => env.instances.length > instancesBefore + 1);
+    respondToLatest([
+      { Reference: "EE-0300/09/26" },
+      { Reference: "XX-9999/01/26" },
+      { Reference: "EE-0301/09/26" },
+    ]);
+
+    await until(() => env.messages.some((m) => m.type === "REFERENCE_SEARCH_READY"));
+    expect(env.messages.find((m) => m.type === "REFERENCE_SEARCH_READY")).toMatchObject({
+      value: "EE-030",
+      mode: "client",
+      count: 2,
+      scanned: 3,
+      truncated: false,
+      direction: "FROM_PAGE",
+      token: TOKEN,
+    });
+
+    // 2. The portal's own display request: no server Reference filter
+    //    is injected, and its response is served from the scan.
+    const display = new env.FakeXhr();
+    env.callOpen(display, GRID_URL);
+    env.callSend(display, JSON.stringify(masaBody));
+    const displayBody = JSON.parse(String(env.sendCalls.at(-1)?.body)) as {
+      Filters?: Record<string, unknown>[];
+    };
+    expect(displayBody.Filters ?? []).not.toContainEqual(
+      expect.objectContaining({ PropertyName: "Reference" }),
+    );
+
+    display.responseText = JSON.stringify({
+      Payload: { Data: [{ Reference: "UNRELATED/01/26" }], TotalRecords: 11 },
+    });
+    display.fire("readystatechange");
+    const served = JSON.parse(display.responseText) as {
+      Payload: { Data: unknown[]; TotalRecords: number };
+    };
+    expect(served.Payload.Data).toEqual([
+      { Reference: "EE-0300/09/26" },
+      { Reference: "EE-0301/09/26" },
+    ]);
+    expect(served.Payload.TotalRecords).toBe(2);
   });
 
   it("still rejects a filter message with the wrong direction", async () => {

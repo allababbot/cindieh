@@ -135,11 +135,28 @@ export type ScrapeMessage = (
   | ScrapeError
   | { type: "INJECTED_READY" }
   /**
-   * A reference prefix search came back empty and the search stops there (see
-   * reference-search.ts and ADR-0012). Not a scrape: the content script only
-   * reports the miss in the panel; the portal grid keeps the empty result.
+   * A client-side reference scan pulled another page of the scope
+   * (reference-search-run.ts, ADR-0046). Not a scrape: the content
+   * script only updates the panel line; the scan owns no Run.
    */
-  | { type: "REFERENCE_SEARCH_NOT_FOUND"; value: unknown }
+  | { type: "REFERENCE_SEARCH_PROGRESS"; value: string; scanned: number }
+  /**
+   * A reference search has its answer and the portal grid may be
+   * asked to show it (ADR-0046): `equals` means the server filter
+   * already in place displays it, `client` means the rewrite serves
+   * `count` scanned matches. `count` is null for `equals`, whose
+   * server-side total the probe page cannot know.
+   */
+  | {
+      type: "REFERENCE_SEARCH_READY";
+      value: string;
+      mode: "equals" | "client";
+      count: number | null;
+      scanned: number;
+      truncated: boolean;
+    }
+  /** A reference search could not run at all; `message` is the panel sentence. */
+  | { type: "REFERENCE_SEARCH_ERROR"; value: string; message: string }
 ) & {
   /** Correlation only; not authentication. Native downloads/readiness are unscoped. */
   runId?: number;
@@ -197,9 +214,13 @@ export type FromContentMessage = (
   /**
    * `matchMode` is optional so the popup's No. Faktur path and the older
    * callers keep the previous behaviour (`contains` for strings, `equals` for
-   * arrays). The reference search sends `startswith` — see reference-search.ts.
+   * arrays). The reference search does not use this message — it sends
+   * `START_REFERENCE_SEARCH` and the MAIN world owns the probe, the scan
+   * and the exact filter (ADR-0046).
    */
   | { type: "SET_SERVER_FILTER"; field: string; value: unknown; matchMode?: string }
+  /** Search the grid by Referensi taken from the page (ADR-0046). An empty value clears the search. */
+  | { type: "START_REFERENCE_SEARCH"; value: string }
   | { type: "CLEAR_FILTERS"; fields: string[] }) & { runId?: number };
 
 // Extend XHR for intercepted properties
@@ -219,4 +240,15 @@ export interface InterceptedXHR extends XMLHttpRequest {
   /** The raw request body stashed by prepareNativeDownloadXhr for row
    *  resolution when the download response arrives. */
   __downloadBody?: string;
+  /** The page this XHR must be answered with when a client-side
+   *  reference result is being served (scraper-xhr-patches.ts,
+   *  ADR-0046): armed at send() for a portal grid request on the
+   *  scanned scope, spent at readyState 4 by the rewrite listener
+   *  wired at open(). */
+  __referencePage?: {
+    first: number;
+    rows: number;
+    sortField?: string;
+    sortOrder?: unknown;
+  };
 }

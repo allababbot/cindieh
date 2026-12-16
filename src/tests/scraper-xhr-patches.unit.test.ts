@@ -23,9 +23,12 @@ import {
   isPaginatedGridBody,
   isRowsPayload,
   type FilterState,
+  type ReferenceRewriteSource,
   type XhrPatchesDeps,
   type XhrPrototypeTarget,
 } from "../content/scraper-xhr-patches";
+import { parseGridBody } from "../content/grid-request";
+import { referenceSearchScopeOf } from "../content/reference-search";
 
 const DOWNLOAD_URL = `https://coretaxdjp.pajak.go.id/api/${DOWNLOAD_ENDPOINT}`;
 const GRID_URL = "https://coretaxdjp.pajak.go.id/api/GetEfakturOutputList";
@@ -76,6 +79,11 @@ function makeXhr(init: Partial<InterceptedXHR> = {}) {
     fireLoad: () => {
       for (const l of listeners.filter((entry) => entry.type === "load")) l.fn();
     },
+    fireReadyState: () => {
+      for (const l of listeners.filter((entry) => entry.type === "readystatechange")) {
+        (l.fn as (this: unknown) => void).call(raw);
+      }
+    },
     setResponse: (payload: unknown) => {
       raw.responseText = typeof payload === "string" ? payload : JSON.stringify(payload);
     },
@@ -87,6 +95,7 @@ interface DepsOptions {
   filterState?: FilterState;
   pageSource?: ExportSource | null;
   inferred?: ExportSource | null;
+  referenceCache?: ReferenceRewriteSource | null;
 }
 
 function makeDeps(options: DepsOptions = {}) {
@@ -110,6 +119,7 @@ function makeDeps(options: DepsOptions = {}) {
     inferSource,
     invoiceRowMap: rowMap,
     onCaptured: (capturedRequest) => captured.push(capturedRequest),
+    getReferenceSearchCache: () => options.referenceCache ?? null,
     logError: (message, error) => errors.push({ message, error }),
   };
 
@@ -653,5 +663,106 @@ describe("install / restore lifecycle", () => {
 
     expect(listenerTypes()).toEqual(["load"]);
     expect(ctx.captured).toHaveLength(1);
+  });
+});
+
+// ?? P3: send() ? client-side reference rewrite (ADR-0046) ?????????????????
+
+describe("send() ? reference rewrite", () => {
+  const MATCHES = [
+    { Reference: "EE-0300/09/26", TaxInvoiceNumber: "001" },
+    { Reference: "EE-0301/09/26", TaxInvoiceNumber: "002" },
+    { Reference: "EE-0302/09/26", TaxInvoiceNumber: "003" },
+  ];
+  const SCOPE_BODY = {
+    Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00712", MatchMode: "equals" }],
+    First: 0,
+    Rows: 10,
+  };
+  const cacheFor = (body: unknown): ReferenceRewriteSource => ({
+    matches: MATCHES,
+    scope: referenceSearchScopeOf(parseGridBody(JSON.stringify(body))),
+  });
+  const SERVER_PAGE = {
+    Payload: { Data: [{ Reference: "UNRELATED/01/26" }], TotalRecords: 11 },
+  };
+
+  function portalPage(
+    ctx: ReturnType<typeof makeDeps>,
+    body: Record<string, unknown>,
+    init: Partial<InterceptedXHR> = {},
+  ) {
+    const fake = makeXhr({ __url: GRID_URL, __headers: {}, ...init });
+    ctx.proto.open.call(fake.xhr, "POST", GRID_URL, true);
+    ctx.proto.send.call(fake.xhr, JSON.stringify(body));
+    fake.setResponse(SERVER_PAGE);
+    return fake;
+  }
+
+  it("serves the requested page of matches into the portal's own response", () => {
+    const ctx = makeDeps({ inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) });
+    const { xhr, fireReadyState, fireLoad } = portalPage(ctx, { ...SCOPE_BODY, First: 0, Rows: 2 });
+
+    fireReadyState();
+
+    const served = JSON.parse(xhr.responseText) as typeof SERVER_PAGE;
+    expect(served.Payload.Data).toEqual(MATCHES.slice(0, 2));
+    expect(served.Payload.TotalRecords).toBe(3);
+
+    // The capture the page's other readers share also sees the served page.
+    fireLoad();
+    expect(ctx.captured[0].initialData).toEqual(MATCHES.slice(0, 2));
+  });
+
+  it("serves later pages from the same cache without new requests", () => {
+    const ctx = makeDeps({ inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) });
+    const { xhr, fireReadyState } = portalPage(ctx, { ...SCOPE_BODY, First: 2, Rows: 2 });
+
+    fireReadyState();
+
+    const served = JSON.parse(xhr.responseText) as typeof SERVER_PAGE;
+    expect(served.Payload.Data).toEqual(MATCHES.slice(2));
+  });
+
+  it("leaves the response untouched when the scope moved since the scan", () => {
+    const ctx = makeDeps({ inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) });
+    const november = {
+      ...SCOPE_BODY,
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00711", MatchMode: "equals" }],
+    };
+    const { xhr, fireReadyState } = portalPage(ctx, november);
+
+    fireReadyState();
+
+    expect(JSON.parse(xhr.responseText)).toEqual(SERVER_PAGE);
+  });
+
+  it("never rewrites an extension-owned request (the scan reads real pages)", () => {
+    const ctx = makeDeps({ inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) });
+    const { xhr, fireReadyState } = portalPage(ctx, SCOPE_BODY, { __isCindiehBulk: true });
+
+    fireReadyState();
+
+    expect(JSON.parse(xhr.responseText)).toEqual(SERVER_PAGE);
+    expect(xhr.__referencePage).toBeUndefined();
+  });
+
+  it("leaves a non-payload response untouched, and spends the arm exactly once", () => {
+    const ctx = makeDeps({ inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) });
+    const fake = portalPage(ctx, SCOPE_BODY);
+    fake.setResponse("not json");
+
+    fake.fireReadyState();
+    expect(fake.xhr.responseText).toBe("not json");
+    expect(fake.xhr.__referencePage).toBeUndefined();
+  });
+
+  it("does nothing without a cache, even on a grid request", () => {
+    const ctx = makeDeps({ inferred: "OUTPUT_TAX" });
+    const { xhr, fireReadyState } = portalPage(ctx, SCOPE_BODY);
+
+    fireReadyState();
+
+    expect(JSON.parse(xhr.responseText)).toEqual(SERVER_PAGE);
   });
 });
