@@ -334,6 +334,59 @@ describe("interceptRequest", () => {
     expect(triggerTimer).toBeDefined();
   });
 
+  it("never elicits a capture when elicitCapture is false: only the timeout is scheduled, and firing it clicks nothing", async () => {
+    const ctx = makeCtx({ lastCaptured: null, queryElementResult: {} as Element });
+    const promise = interceptRequest(ctx, { elicitCapture: false });
+
+    // One timer (the timeout) — no 500 ms trigger click is scheduled.
+    expect(ctx._timeouts).toHaveLength(1);
+    expect(ctx._timeouts[0].ms).toBe(15000);
+
+    ctx._timeouts[0].fn();
+    await expect(promise).rejects.toThrow("Timeout");
+    expect(ctx.queryElement).not.toHaveBeenCalled();
+    expect(ctx._clickedElements).toHaveLength(0);
+  });
+
+  it("still resolves from a portal-owned capture when elicitCapture is false", async () => {
+    const ctx = makeCtx({ lastCaptured: null });
+    const promise = interceptRequest(ctx, { elicitCapture: false });
+
+    const captured = makeCapture("OUTPUT_TAX");
+    ctx._subscribers[0](captured);
+
+    await expect(promise).resolves.toBe(captured);
+    expect(ctx._clearTimeoutHandles).toEqual([0]);
+  });
+
+  it("reuses a stale cache immediately when reuseStaleCache is set and the source still matches", async () => {
+    const captured = makeCapture("OUTPUT_TAX");
+    const ctx = makeCtx({
+      lastCaptured: captured,
+      lastCapturedTime: Date.now() - 301_000,
+      currentPageSource: "OUTPUT_TAX",
+    });
+    const promise = interceptRequest(ctx, { elicitCapture: false, reuseStaleCache: true });
+
+    await expect(promise).resolves.toBe(captured);
+    expect(ctx._timeouts).toHaveLength(0);
+  });
+
+  it("does not reuse a stale cache by default: it waits for a fresh capture", async () => {
+    const captured = makeCapture("OUTPUT_TAX");
+    const ctx = makeCtx({
+      lastCaptured: captured,
+      lastCapturedTime: Date.now() - 301_000,
+      currentPageSource: "OUTPUT_TAX",
+    });
+    const promise = interceptRequest(ctx, { elicitCapture: false });
+
+    expect(ctx._timeouts).toHaveLength(1);
+    const fresh = makeCapture("OUTPUT_TAX");
+    ctx._subscribers[0](fresh);
+    await expect(promise).resolves.toBe(fresh);
+  });
+
   it("schedules timeout rejection timer with 15000ms delay", () => {
     const ctx = makeCtx({ lastCaptured: null });
     interceptRequest(ctx);

@@ -7,7 +7,7 @@
 
 import { buildEfakturDownloadUrl, buildEfakturPdfBody } from "./scraper-helpers";
 import { abortError } from "./scraper-context";
-import { filterEntry, filtersKeyOf, parseGridBody } from "./grid-request";
+import { TOTAL_COUNT_FIELDS, filterEntry, filtersKeyOf, parseGridBody } from "./grid-request";
 import { unwrapPdfData, isSuccessfulPdfResponse } from "./scraper-pdf";
 import type { CapturedRequest } from "./scraper-types";
 
@@ -108,20 +108,6 @@ export interface GridPage {
   /** Rows the server says match this filter, or null when it did not say. */
   total: number | null;
 }
-
-/**
- * Field names the grid endpoints have been observed to report the matching row
- * count under. Checked in order; the first numeric one wins. Kept here rather
- * than in the loop so the parser and the capture path agree on what counts.
- */
-export const TOTAL_COUNT_FIELDS = [
-  "Total",
-  "TotalRecords",
-  "TotalCount",
-  "Count",
-  "RecordsTotal",
-  "TotalRow",
-] as const;
 
 /**
  * Pull the count out of a parsed grid payload, or null when there is none.

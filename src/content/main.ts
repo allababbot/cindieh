@@ -442,33 +442,45 @@ const pageMessageDispatcher = createMessageDispatcher({
       );
     },
 
+    // Search reports carry no runId (bridge accepts them unscoped), and
+    // a Run starting cancels the scan in the MAIN world — but a report
+    // already posted cannot be recalled. While a Run owns the page a
+    // stale report must neither click Cari nor overwrite its status
+    // line, so all three handlers drop it (ADR-0046 lifecycle).
     REFERENCE_SEARCH_PROGRESS: (msg) => {
+      if (runLifecycle.isRunning()) return;
       updatePanelStatus(
         `Mencari Referensi "${msg.value}"... ${msg.scanned} baris diperiksa.`,
       );
     },
 
     REFERENCE_SEARCH_READY: (msg) => {
+      if (runLifecycle.isRunning()) return;
       // The search has its answer: ask the portal grid to show it. In
       // `equals` mode the server filter the MAIN world left in place
       // does the showing; in `client` mode the scanned matches are
       // served into that same request (ADR-0046). A zero count is a
-      // miss the grid shows as an empty result, not a stale page.
+      // miss the grid shows as an empty result, not a stale page —
+      // unless the scan stopped at the cap, where zero matches in the
+      // rows pulled prove nothing about the rows never reached.
       triggerSearch();
-      if (msg.count === 0) {
+      if (msg.mode === "client" && msg.truncated) {
+        updatePanelStatus(
+          msg.count === 0
+            ? `Referensi "${msg.value}" tidak ditemukan dalam ${msg.scanned} baris yang diperiksa, tetapi pencarian berhenti di batas pencarian — hasil mungkin belum lengkap. Persempit dengan memilih masa pajak.`
+            : `Referensi "${msg.value}": ${msg.count} baris ditemukan, tetapi pencarian berhenti setelah ${msg.scanned} baris diperiksa (batas pencarian). Hasil mungkin belum lengkap — persempit dengan memilih masa pajak.`,
+        );
+      } else if (msg.count === 0) {
         updatePanelStatus(`Referensi "${msg.value}" tidak ditemukan.`);
       } else if (msg.mode === "client") {
-        updatePanelStatus(
-          msg.truncated
-            ? `Referensi "${msg.value}": ${msg.count} baris ditemukan, tetapi pencarian berhenti setelah ${msg.scanned} baris diperiksa (batas pencarian). Hasil mungkin belum lengkap — persempit dengan memilih masa pajak.`
-            : `Referensi "${msg.value}": ${msg.count} baris ditemukan.`,
-        );
+        updatePanelStatus(`Referensi "${msg.value}": ${msg.count} baris ditemukan.`);
       } else {
         updatePanelStatus(`Referensi "${msg.value}" ditemukan.`);
       }
     },
 
     REFERENCE_SEARCH_ERROR: (msg) => {
+      if (runLifecycle.isRunning()) return;
       updatePanelStatus(String(msg.message));
     },
   }, isAcceptedPageMessage),

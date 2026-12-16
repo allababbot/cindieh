@@ -221,3 +221,30 @@ export const GRID_FILTER_NAMES = {
   /** The filter carrying the tax year. */
   year: ["TaxInvoiceYear", "Tahun", "Year"],
 } as const;
+
+/**
+ * The filter properties the extension injects itself. ONE list for both
+ * readers: `injectFilters` strips exactly these before re-adding the
+ * active ones, and the reference search's scope signature ignores
+ * exactly these — a body carrying our filter and a body without it
+ * describe the same scope. Two copies would drift silently on the
+ * scope side: the signature would stop matching what injection strips.
+ */
+export const EXTENSION_FILTER_FIELDS = ["Reference", "TaxInvoiceNumber"] as const;
+
+/**
+ * Field names a grid payload may report its matching row count under.
+ * One list for both readers of the count: the parser that reads the
+ * server's total (`readGridTotal`, scraper-xhr.ts) and the rewritten
+ * payload that replaces every total a client-side reference result
+ * carries (`filterGridPayloadObject`, reference-search.ts). Checked in
+ * order; the first numeric one wins where a reader asks for a value.
+ */
+export const TOTAL_COUNT_FIELDS = [
+  "Total",
+  "TotalRecords",
+  "TotalCount",
+  "Count",
+  "RecordsTotal",
+  "TotalRow",
+] as const;

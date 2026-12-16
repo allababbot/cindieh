@@ -25,6 +25,7 @@ import type { ExportSource } from "./page-context";
 import type { CapturedRequest, InterceptedXHR } from "./scraper-types";
 import { DOWNLOAD_ENDPOINT } from "./scraper-fetch";
 import {
+  EXTENSION_FILTER_FIELDS,
   filterEntry as gridFilterEntry,
   filterName,
   filtersKeyOf,
@@ -41,9 +42,6 @@ import { prepareNativeDownloadXhr, type PdfDownloadSession } from "./scraper-pdf
 
 /** Filter state owned by the scraper, read fresh on every send(). */
 export type FilterState = Record<string, { value: unknown; matchMode: string }>;
-
-/** Filter properties the extension injects itself; stripped before re-adding. */
-export const EXTENSION_FILTER_FIELDS = ["Reference", "TaxInvoiceNumber"];
 
 /** Mutable surface being patched — `XMLHttpRequest.prototype` in production. */
 export interface XhrPrototypeTarget {
@@ -72,18 +70,22 @@ export interface XhrPatchesDeps {
   /**
    * The client-side reference result to serve instead of the server's
    * page (ADR-0046), or null outside one. Read fresh at send() (to arm
-   * the request) and at readyState 4 (to rewrite its response), so a
-   * superseded search stops being served between the two.
+   * the request, recording its scope and value) and at readyState 4
+   * (to rewrite its response, only if the cache still carries that
+   * same scope and value), so a superseded search stops being served
+   * between the two.
    */
   getReferenceSearchCache?: () => ReferenceRewriteSource | null;
   /** Records a filter-injection failure — `debugError` in production. */
   logError: (message: string, error: unknown) => void;
 }
 
-/** The matches + scope a rewritten grid response is served from (reference-search-run.ts owns the search that fills it). */
+/** The matches + scope + value a rewritten grid response is served from (reference-search-run.ts owns the search that fills it). */
 export interface ReferenceRewriteSource {
   matches: readonly Record<string, unknown>[];
   scope: string;
+  /** The normalised prefix the matches were found for. */
+  value: string;
 }
 
 export interface XhrPatches {
@@ -113,7 +115,7 @@ export function injectFilters(
 
   if (Array.isArray(parsed[filterKey])) {
     parsed[filterKey] = (parsed[filterKey] as GridFilter[]).filter(
-      (f) => !EXTENSION_FILTER_FIELDS.includes(filterName(f)),
+      (f) => !EXTENSION_FILTER_FIELDS.includes(filterName(f) as (typeof EXTENSION_FILTER_FIELDS)[number]),
     );
 
     for (const [field, config] of Object.entries(filterState)) {
@@ -230,6 +232,10 @@ export function wireReferenceRewriteListener(
     this.__referencePage = undefined;
     const cache = getCache();
     if (!cache) return;
+    // A newer search may have replaced the cache between send() and
+    // now, possibly for a different scope: serve only the result this
+    // request was armed with, never whatever happens to be current.
+    if (cache.scope !== armed.scope || cache.value !== armed.value) return;
     rewriteReferenceGridResponse(this, cache, armed);
   });
 }
@@ -290,10 +296,17 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
         }
         // The reference-result rewrite reader (ADR-0046), armed in
         // send() only for a portal grid request on the scanned scope.
-        // Registered on every XHR and inert until armed, so the
-        // ordering guarantee above holds without knowing at open()
-        // whether this request will be a grid page.
-        wireReferenceRewriteListener(this, () => getReferenceSearchCache?.() ?? null);
+        // send() can only arm when the URL is a known grid source or
+        // the page itself is a grid page, so the reader is wired only
+        // then (and never on the download endpoint, whose send()
+        // returns before arming) — everywhere else it could never
+        // fire, and registering it would tax every XHR on the page.
+        if (
+          !this.__url?.includes(DOWNLOAD_ENDPOINT) &&
+          (inferSource(this.__url ?? "") || getPageSource())
+        ) {
+          wireReferenceRewriteListener(this, () => getReferenceSearchCache?.() ?? null);
+        }
         return result;
       };
 
@@ -353,7 +366,14 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
           if (referenceCache) {
             const parsedBody = parseGridBody(finalBody);
             if (parsedBody && referenceSearchScopeOf(parsedBody) === referenceCache.scope) {
-              this.__referencePage = gridPageRequestOf(parsedBody);
+              // Record WHICH result armed this request: at readyState 4
+              // the cache is re-read, and a superseding search may have
+              // replaced it (possibly for another scope).
+              this.__referencePage = {
+                ...gridPageRequestOf(parsedBody),
+                scope: referenceCache.scope,
+                value: referenceCache.value,
+              };
             }
           }
         }

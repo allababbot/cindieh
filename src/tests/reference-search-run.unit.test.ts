@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createReferenceSearch,
   type ReferenceSearchDeps,
+  type ScopeRowsResult,
 } from "../content/reference-search-run";
 import { referenceSearchScopeOf, REFERENCE_SEARCH_MAX_SCANNED_ROWS } from "../content/reference-search";
 import { parseGridBody } from "../content/grid-request";
@@ -37,6 +38,8 @@ interface Harness {
   search: ReturnType<typeof createReferenceSearch>;
   emitted: ScrapeMessage[];
   exactFilter: Array<string | null>;
+  /** The exact filter the fake page currently holds, after every set/clear. */
+  currentExactFilter: () => string | null;
   probeExact: ReturnType<typeof vi.fn<ReferenceSearchDeps["probeExact"]>>;
   fetchScopeRows: ReturnType<typeof vi.fn<ReferenceSearchDeps["fetchScopeRows"]>>;
   waitForTemplate: ReturnType<typeof vi.fn<ReferenceSearchDeps["waitForTemplate"]>>;
@@ -52,21 +55,29 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
   const fetchScopeRows = vi.fn(
     async (
       _template: CapturedRequest,
-      _isCancelled: () => boolean,
+      _shouldStop: () => boolean,
       onProgress: (scanned: number) => void,
-    ) => {
+    ): Promise<ScopeRowsResult> => {
       onProgress(SCOPE_ROWS.length);
-      return SCOPE_ROWS;
+      return { rows: SCOPE_ROWS, truncated: false };
     },
   );
   const waitForTemplate = vi.fn(async () => TEMPLATE);
 
+  let currentExact: string | null = null;
   const deps: ReferenceSearchDeps = {
     waitForTemplate,
     probeExact,
     fetchScopeRows,
     setExactFilter: (value) => {
+      currentExact = value;
       exactFilter.push(value);
+    },
+    clearExactFilterIfCurrent: (value) => {
+      if (currentExact === value) {
+        currentExact = null;
+        exactFilter.push(null);
+      }
     },
     isBusy: () => busy,
     emit: (msg) => {
@@ -79,6 +90,7 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
     search: createReferenceSearch(deps),
     emitted,
     exactFilter,
+    currentExactFilter: () => currentExact,
     probeExact,
     fetchScopeRows,
     waitForTemplate,
@@ -152,11 +164,28 @@ describe("reference search — exact probe first", () => {
 });
 
 describe("reference search — bounds and failures", () => {
+  it("marks the result truncated when the fetch itself ended short (server-capped page), below the cap", async () => {
+    const h = makeHarness({
+      fetchScopeRows: vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(async (_t, _c, onProgress) => {
+        onProgress(SCOPE_ROWS.length);
+        return { rows: SCOPE_ROWS, truncated: true };
+      }),
+    });
+    await h.search.start("EE-030");
+    expect(readyOf(h)).toMatchObject({
+      mode: "client",
+      count: 2,
+      scanned: SCOPE_ROWS.length,
+      truncated: true,
+    });
+    expect(h.search.cache()?.truncated).toBe(true);
+  });
+
   it("marks the result truncated when the scan reaches the cap", async () => {
     const h = makeHarness({
-      fetchScopeRows: vi.fn(async (_t, _c, onProgress) => {
+      fetchScopeRows: vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(async (_t, _c, onProgress) => {
         onProgress(REFERENCE_SEARCH_MAX_SCANNED_ROWS);
-        return SCOPE_ROWS;
+        return { rows: SCOPE_ROWS, truncated: false };
       }),
     });
     await h.search.start("EE-030");
@@ -236,22 +265,18 @@ describe("reference search — bounds and failures", () => {
 
 describe("reference search — superseding", () => {
   it("a newer search wins; the superseded one reports nothing and caches nothing", async () => {
-    let releaseFirst!: (rows: Record<string, unknown>[]) => void;
+    let releaseFirst!: (result: ScopeRowsResult) => void;
     let call = 0;
-    const fetchScopeRows = vi.fn(
-      async (
-        _t: CapturedRequest,
-        _c: () => boolean,
-        onProgress: (scanned: number) => void,
-      ) => {
+    const fetchScopeRows = vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(
+      async (_t, _c, onProgress) => {
         call++;
         if (call === 1) {
-          return new Promise<Record<string, unknown>[]>((resolve) => {
+          return new Promise<ScopeRowsResult>((resolve) => {
             releaseFirst = resolve;
           });
         }
         onProgress(1);
-        return [{ Reference: "EE-0200/09/26" }];
+        return { rows: [{ Reference: "EE-0200/09/26" }], truncated: false };
       },
     );
     const h = makeHarness({ fetchScopeRows });
@@ -264,7 +289,7 @@ describe("reference search — superseding", () => {
     await second;
     expect(h.search.cache()).toMatchObject({ value: "EE-02" });
 
-    releaseFirst([{ Reference: "EE-0100/09/26" }]);
+    releaseFirst({ rows: [{ Reference: "EE-0100/09/26" }], truncated: false });
     await first;
 
     const readys = h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY");
@@ -297,11 +322,45 @@ describe("reference search — superseding", () => {
     expect(h.fetchScopeRows).not.toHaveBeenCalled();
   });
 
+  it("a superseded probe does not clear the newer search's exact filter", async () => {
+    let releaseFirst!: (hit: boolean) => void;
+    let call = 0;
+    const probeExact = vi.fn<ReferenceSearchDeps["probeExact"]>(async () => {
+      call++;
+      if (call === 1) {
+        return new Promise<boolean>((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+      return true;
+    });
+    const h = makeHarness({ probeExact });
+
+    const first = h.search.start("EE-0100/09/26");
+    await vi.waitFor(() => expect(probeExact).toHaveBeenCalledTimes(1));
+
+    // The newer search probes, hits, and keeps ITS exact filter.
+    const second = h.search.start("EE-0200/09/26");
+    await second;
+    expect(h.currentExactFilter()).toBe("EE-0200/09/26");
+
+    // The superseded probe finally returns: it must not delete the
+    // filter now holding the newer search's value.
+    releaseFirst(true);
+    await first;
+
+    expect(h.currentExactFilter()).toBe("EE-0200/09/26");
+    expect(h.exactFilter).toEqual(["EE-0100/09/26", "EE-0200/09/26"]);
+    const readys = h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY");
+    expect(readys).toHaveLength(1);
+    expect(readys[0]).toMatchObject({ value: "EE-0200/09/26", mode: "equals" });
+  });
+
   it("cancel() during a scan drops its result silently", async () => {
-    let release!: (rows: Record<string, unknown>[]) => void;
-    const fetchScopeRows = vi.fn(
+    let release!: (result: ScopeRowsResult) => void;
+    const fetchScopeRows = vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(
       async () =>
-        new Promise<Record<string, unknown>[]>((resolve) => {
+        new Promise<ScopeRowsResult>((resolve) => {
           release = resolve;
         }),
     );
@@ -310,7 +369,7 @@ describe("reference search — superseding", () => {
     const pending = h.search.start("EE-030");
     await vi.waitFor(() => expect(fetchScopeRows).toHaveBeenCalledTimes(1));
     h.search.cancel();
-    release(SCOPE_ROWS);
+    release({ rows: SCOPE_ROWS, truncated: false });
     await pending;
 
     expect(readyOf(h)).toBeUndefined();

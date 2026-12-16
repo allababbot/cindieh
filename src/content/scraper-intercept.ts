@@ -32,10 +32,10 @@ const CACHE_TTL_MS = 300_000; // 5 minutes
  * - The capture is younger than CACHE_TTL_MS.
  * - The cached source matches either the visible grid or the current page.
  */
-export function isCacheValid(ctx: CaptureContext): boolean {
+/** Whether the cached request belongs to the grid this page shows now — freshness aside. */
+function cachedSourceMatches(ctx: CaptureContext): boolean {
   const last = ctx.getLastCaptured();
   if (!last) return false;
-  if (Date.now() - ctx.getLastCapturedTime() >= CACHE_TTL_MS) return false;
 
   const visibleSource = ctx.getVisibleGridSource();
   const pageSource = ctx.getCurrentPageSource();
@@ -45,6 +45,13 @@ export function isCacheValid(ctx: CaptureContext): boolean {
   if (ctx.isWithholdingPage() && last.source === "WITHHOLDING_SLIPS") return true;
 
   return false;
+}
+
+export function isCacheValid(ctx: CaptureContext): boolean {
+  if (!ctx.getLastCaptured()) return false;
+  if (Date.now() - ctx.getLastCapturedTime() >= CACHE_TTL_MS) return false;
+
+  return cachedSourceMatches(ctx);
 }
 
 // ── Trigger helpers ─────────────────────────────────────
@@ -96,19 +103,45 @@ const TRIGGER_DELAY_MS = 500;
 
 // ── interceptRequest ────────────────────────────────────
 
+/** What a caller is willing to do to get a fresh capture. */
+export interface InterceptRequestOptions {
+  /**
+   * Click the paginator/search trigger after TRIGGER_DELAY_MS to
+   * elicit a capture (the default, what a scrape wants). False waits
+   * only for a request the portal sends on its own — a reference
+   * search must never move the portal's grid to obtain its template;
+   * with no template it simply reports that the grid is not shown.
+   */
+  elicitCapture?: boolean;
+  /**
+   * Reuse the last captured request past CACHE_TTL_MS when its source
+   * still matches the grid shown. A scrape wants freshness (it will
+   * elicit a new capture anyway); a reference search must not click,
+   * and the portal's last own request is exactly the template its
+   * scope is defined by — however long ago it was sent. Without this
+   * a search on a grid displayed more than five minutes ago would
+   * wait out the full capture timeout for a request nobody sends.
+   */
+  reuseStaleCache?: boolean;
+}
+
 /**
  * Wait for the next captured XHR request, reusing the cache when valid.
  *
  * Behaviour:
  * 1. If the cache is still valid, resolves immediately with the cached request.
- * 2. Otherwise, schedules a trigger click after TRIGGER_DELAY_MS and waits up
- *    to CAPTURE_TIMEOUT_MS for the XHR patch to call a capture subscriber.
+ * 2. Otherwise, schedules a trigger click after TRIGGER_DELAY_MS (unless
+ *    `elicitCapture` is false) and waits up to CAPTURE_TIMEOUT_MS for the
+ *    XHR patch to call a capture subscriber.
  * 3. On timeout, rejects with a user-facing error message.
  *
  * All browser interactions (setTimeout, DOM queries) go through `ctx` so this
  * function is fully testable without a real browser environment.
  */
-export function interceptRequest(ctx: CaptureContext): Promise<CapturedRequest> {
+export function interceptRequest(
+  ctx: CaptureContext,
+  options: InterceptRequestOptions = {},
+): Promise<CapturedRequest> {
   return new Promise<CapturedRequest>((resolve, reject) => {
     const signal = ctx.signal;
     if (signal?.aborted) {
@@ -116,8 +149,9 @@ export function interceptRequest(ctx: CaptureContext): Promise<CapturedRequest> 
       return;
     }
 
-    // Fast path: reuse cached request
-    if (isCacheValid(ctx)) {
+    // Fast path: reuse cached request — fresh for everyone, or stale
+    // but still this grid's own last request for a caller who asked.
+    if (isCacheValid(ctx) || (options.reuseStaleCache === true && cachedSourceMatches(ctx))) {
       debugLog("Using cached request from history.");
       resolve(ctx.getLastCaptured()!);
       return;
@@ -151,9 +185,11 @@ export function interceptRequest(ctx: CaptureContext): Promise<CapturedRequest> 
         return;
       }
 
-      handles.push(ctx.setTimeout(() => {
-        if (!settled) triggerXhrCapture(ctx);
-      }, TRIGGER_DELAY_MS));
+      if (options.elicitCapture !== false) {
+        handles.push(ctx.setTimeout(() => {
+          if (!settled) triggerXhrCapture(ctx);
+        }, TRIGGER_DELAY_MS));
+      }
 
       handles.push(ctx.setTimeout(() => {
         if (settled) return;

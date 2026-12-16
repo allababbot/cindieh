@@ -43,6 +43,19 @@ export interface ReferenceSearchCache {
   truncated: boolean;
 }
 
+/** What one scope fetch returns: the rows pulled, and whether the fetch itself ended short. */
+export interface ScopeRowsResult {
+  /** Every row the fetch collected, in fetch order. */
+  rows: Record<string, unknown>[];
+  /**
+   * True when the server's own row total says more rows exist than were
+   * collected (a page size the portal capped below the requested step —
+   * the finding `scrapePaginated` already reports for a Run). Distinct
+   * from the scan cap: the READY message's `truncated` is either one.
+   */
+  truncated: boolean;
+}
+
 export interface ReferenceSearchDeps {
   /**
    * The next usable grid request template, waiting for the portal to
@@ -61,14 +74,16 @@ export interface ReferenceSearchDeps {
   /**
    * Every row of the template's scope, fetched page by page with the
    * extension's pacing (install binds this to the paginated loop).
-   * `isCancelled` must stop the fetch; `onProgress` reports the
-   * cumulative scanned count after each page.
+   * `shouldStop` must stop the fetch — it is wider than this search's
+   * own cancellation (the caller folds the scan cap and a Run owning
+   * the page into it); `onProgress` reports the cumulative scanned
+   * count after each page.
    */
   fetchScopeRows: (
     template: CapturedRequest,
-    isCancelled: () => boolean,
+    shouldStop: () => boolean,
     onProgress: (scanned: number) => void,
-  ) => Promise<Record<string, unknown>[]>;
+  ) => Promise<ScopeRowsResult>;
   /**
    * Set (or, with null, clear) the Reference entry in the page
    * world's filter state — what `injectFilters` writes into the
@@ -79,6 +94,14 @@ export interface ReferenceSearchDeps {
    * rewrite serves the matches instead.
    */
   setExactFilter: (value: string | null) => void;
+  /**
+   * Clear the exact filter only if it still holds `value` — the
+   * superseded search's retreat. By the time a cancelled probe
+   * returns, a newer search (or a Run started from the filtered grid)
+   * may own the filter state; clearing unconditionally would delete
+   * THEIR filter, not this search's.
+   */
+  clearExactFilterIfCurrent: (value: string) => void;
   /** True while a Run owns the page — a search must not fetch beside one. */
   isBusy: () => boolean;
   /** Tell the isolated world what the panel should say. */
@@ -101,6 +124,15 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
   let token = 0;
   let activeCache: ReferenceSearchCache | null = null;
 
+  const refuseWhileBusy = (value: string): void => {
+    deps.emit({
+      type: "REFERENCE_SEARCH_ERROR",
+      value,
+      message:
+        "Pencarian Referensi tidak dapat dijalankan saat proses lain sedang berjalan. Coba lagi setelah proses selesai.",
+    });
+  };
+
   async function start(rawValue: string): Promise<void> {
     const value = normalizeReferenceSearchValue(rawValue);
     const myToken = ++token;
@@ -113,12 +145,7 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
     }
 
     if (deps.isBusy()) {
-      deps.emit({
-        type: "REFERENCE_SEARCH_ERROR",
-        value,
-        message:
-          "Pencarian Referensi tidak dapat dijalankan saat proses lain sedang berjalan. Coba lagi setelah proses selesai.",
-      });
+      refuseWhileBusy(value);
       return;
     }
 
@@ -135,12 +162,7 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
         return;
       }
       if (deps.isBusy()) {
-        deps.emit({
-          type: "REFERENCE_SEARCH_ERROR",
-          value,
-          message:
-            "Pencarian Referensi tidak dapat dijalankan saat proses lain sedang berjalan. Coba lagi setelah proses selesai.",
-        });
+        refuseWhileBusy(value);
         return;
       }
 
@@ -157,8 +179,11 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
       }
       if (isCancelled()) {
         // Superseded mid-probe: leave no filter behind for a search
-        // that is no longer the user's current question.
-        deps.setExactFilter(null);
+        // that is no longer the user's current question — but only
+        // OUR filter. A newer search may already have set its own (or
+        // a Run may be scraping the grid this filter narrowed), and
+        // the unconditional clear used to delete theirs.
+        deps.clearExactFilterIfCurrent(value);
         return;
       }
       if (hit) {
@@ -179,7 +204,7 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
       deps.setExactFilter(null);
       let scanned = 0;
       const atCap = (): boolean => isCancelled() || deps.isBusy() || scanned >= REFERENCE_SEARCH_MAX_SCANNED_ROWS;
-      const rows = await deps.fetchScopeRows(template, atCap, (count) => {
+      const scope = await deps.fetchScopeRows(template, atCap, (count) => {
         scanned = count;
         if (!isCancelled()) {
           deps.emit({ type: "REFERENCE_SEARCH_PROGRESS", value, scanned: count });
@@ -187,8 +212,13 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
       });
       if (isCancelled()) return;
 
+      const rows = scope.rows;
       const scannedTotal = Math.max(scanned, rows.length);
-      const truncated = scannedTotal >= REFERENCE_SEARCH_MAX_SCANNED_ROWS;
+      // Truncated by either bound: the scan cap, or a fetch the server
+      // cut short (its own total says more rows exist) — reporting the
+      // second as a complete count would claim rows nobody pulled.
+      const truncated =
+        scannedTotal >= REFERENCE_SEARCH_MAX_SCANNED_ROWS || scope.truncated;
       activeCache = {
         value,
         matches: filterRowsByReferencePrefix(rows, value),

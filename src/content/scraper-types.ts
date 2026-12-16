@@ -244,11 +244,15 @@ export interface InterceptedXHR extends XMLHttpRequest {
    *  reference result is being served (scraper-xhr-patches.ts,
    *  ADR-0046): armed at send() for a portal grid request on the
    *  scanned scope, spent at readyState 4 by the rewrite listener
-   *  wired at open(). */
+   *  wired at open(). `scope`/`value` name the result it was armed
+   *  with, rechecked against the cache at spend time so a superseding
+   *  search's result is never served into this older request. */
   __referencePage?: {
     first: number;
     rows: number;
     sortField?: string;
     sortOrder?: unknown;
+    scope: string;
+    value: string;
   };
 }

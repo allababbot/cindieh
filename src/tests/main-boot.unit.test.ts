@@ -631,6 +631,70 @@ describe("main boot — reference search", () => {
     expect(cari.click).toHaveBeenCalledTimes(1);
   });
 
+  it("reports a truncated zero-match as possibly incomplete, never as a proven miss", async () => {
+    const { env, cari } = await bootOutputTax();
+
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "EE-0300" } });
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_READY",
+        value: "EE-0300",
+        mode: "client",
+        count: 0,
+        scanned: 20000,
+        truncated: true,
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
+
+    const status = env.doc.getElementById("ch-f-status")!.textContent;
+    expect(status).toContain("belum lengkap");
+    expect(status).toContain("Persempit dengan memilih masa pajak");
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops a search report that arrives while a Run owns the page (no Cari click, no status overwrite)", async () => {
+    const { env, cari } = await bootOutputTax();
+    const { runLifecycle } = await import("../content/run-lifecycle");
+    runLifecycle.begin("scrape");
+
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_READY",
+        value: "EE-0300",
+        mode: "client",
+        count: 2,
+        scanned: 3,
+        truncated: false,
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_PROGRESS",
+        value: "EE-0300",
+        scanned: 500,
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
+
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).not.toHaveBeenCalled();
+    expect(env.doc.getElementById("ch-f-status")!.textContent).not.toContain("baris ditemukan");
+    expect(env.doc.getElementById("ch-f-status")!.textContent).not.toContain("500 baris diperiksa");
+    runLifecycle.reset();
+  });
+
   it("reports a search error in the panel without clicking Cari", async () => {
     const { env, cari } = await bootOutputTax();
 
@@ -1727,6 +1791,7 @@ describe("main boot — the in-page event seam", () => {
 
   it("keeps a broken PDF payload from ending the message loop", async () => {
     const { env, runId } = await bootRunning();
+    const run = (await import("../content/run-lifecycle")).runLifecycle;
 
     // base64ToBlob throws on an empty payload; the handler must swallow it,
     // because an exception here would end the dispatch of the messages behind it.
@@ -1740,7 +1805,11 @@ describe("main boot — the in-page event seam", () => {
       }),
     ).not.toThrow();
 
-    fromPage(env, { type: "REFERENCE_SEARCH_READY", value: "EE-0300", mode: "client", count: 0, scanned: 1, truncated: false, runId });
+    // The follow-up probe runs after the Run ends: search reports are
+    // dropped while a Run owns the page (ADR-0046), so only a message
+    // sent afterwards can prove the loop survived.
+    run.reset();
+    fromPage(env, { type: "REFERENCE_SEARCH_READY", value: "EE-0300", mode: "client", count: 0, scanned: 1, truncated: false });
     expect(status(env)).toContain("EE-0300");
   });
 

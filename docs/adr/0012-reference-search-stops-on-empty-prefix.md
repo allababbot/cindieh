@@ -1,6 +1,6 @@
 # An empty reference prefix search stops with a not-found notice instead of widening to `contains`
 
-Status: Accepted
+Status: Superseded by [ADR-0046](0046-a-reference-search-scans-the-shown-scope-on-the-client.md) — the server prefix match it relied on no longer exists; its stop-on-empty half survives there as the zero-count result. The measurements below are the evidence both decisions rest on.
 Date: 2026-09-24
 Supersedes: the widening half of [ADR-0011](0011-reference-search-prefix-first.md) (prefix-first remains, widening is removed)
 

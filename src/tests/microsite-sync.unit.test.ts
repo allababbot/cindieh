@@ -54,6 +54,7 @@ import {
   normalizeFilenamePrefix,
 } from "../shared/extension-preferences";
 import { SHORTCUTS } from "../content/shortcuts";
+import { REFERENCE_SEARCH_MAX_SCANNED_ROWS } from "../content/reference-search";
 
 // ── Fixtures, read from disk on every run ──────────────────────────────────
 
@@ -863,6 +864,21 @@ describe("microsite — feature tabs", () => {
     // pairwise `\r?\n` matters: this file is read from disk, and a Windows
     // checkout stores it with CRLF.
     expect(micrositeJs).toMatch(/aria-hidden[^\n]*\r?\n\s*[^\n]*tabIndex = -1/);
+  });
+});
+
+describe("microsite — the reference search's stated cost", () => {
+  it("states the client-scan bound the code enforces, and no longer claims there is no slower search", () => {
+    const referencePanel = panel("p4");
+    if (referencePanel === "") {
+      throw new Error('microsite feature panel #p4 not found — update this suite');
+    }
+    const cap = String(REFERENCE_SEARCH_MAX_SCANNED_ROWS).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+    expect(referencePanel, "the reference-search panel does not state the scan bound").toContain(cap);
+    expect(referencePanel, "the panel still claims no slower search runs").not.toContain(
+      "tidak menjalankan pencarian yang lebih lambat",
+    );
+    expect(referencePanel, "the panel does not say a prefix is scanned on the client").toContain("memindai");
   });
 });
 

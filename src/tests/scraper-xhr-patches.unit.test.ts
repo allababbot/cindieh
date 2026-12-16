@@ -16,7 +16,6 @@ import type { ExportSource } from "../content/page-context";
 import type { CapturedRequest, InterceptedXHR } from "../content/scraper-types";
 import { DOWNLOAD_ENDPOINT } from "../content/scraper-fetch";
 import {
-  EXTENSION_FILTER_FIELDS,
   createXhrPatches,
   fillInvoiceRowIndex,
   injectFilters,
@@ -27,7 +26,7 @@ import {
   type XhrPatchesDeps,
   type XhrPrototypeTarget,
 } from "../content/scraper-xhr-patches";
-import { parseGridBody } from "../content/grid-request";
+import { EXTENSION_FILTER_FIELDS, parseGridBody } from "../content/grid-request";
 import { referenceSearchScopeOf } from "../content/reference-search";
 
 const DOWNLOAD_URL = `https://coretaxdjp.pajak.go.id/api/${DOWNLOAD_ENDPOINT}`;
@@ -679,8 +678,9 @@ describe("send() ? reference rewrite", () => {
     First: 0,
     Rows: 10,
   };
-  const cacheFor = (body: unknown): ReferenceRewriteSource => ({
+  const cacheFor = (body: unknown, value = "EE-030"): ReferenceRewriteSource => ({
     matches: MATCHES,
+    value,
     scope: referenceSearchScopeOf(parseGridBody(JSON.stringify(body))),
   });
   const SERVER_PAGE = {
@@ -732,6 +732,35 @@ describe("send() ? reference rewrite", () => {
     };
     const { xhr, fireReadyState } = portalPage(ctx, november);
 
+    fireReadyState();
+
+    expect(JSON.parse(xhr.responseText)).toEqual(SERVER_PAGE);
+  });
+
+  it("does not serve an armed request when the cache was superseded by another scope before readyState 4", () => {
+    const november = {
+      ...SCOPE_BODY,
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00711", MatchMode: "equals" }],
+    };
+    const opts: DepsOptions = { inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) };
+    const ctx = makeDeps(opts);
+    const { xhr, fireReadyState } = portalPage(ctx, SCOPE_BODY);
+
+    // A newer search for another masa finishes while this display
+    // request is still in flight: its result must not be served here.
+    opts.referenceCache = cacheFor(november);
+    fireReadyState();
+
+    expect(JSON.parse(xhr.responseText)).toEqual(SERVER_PAGE);
+    expect(xhr.__referencePage).toBeUndefined();
+  });
+
+  it("does not serve an armed request when the cache was superseded by another value on the same scope", () => {
+    const opts: DepsOptions = { inferred: "OUTPUT_TAX", referenceCache: cacheFor(SCOPE_BODY) };
+    const ctx = makeDeps(opts);
+    const { xhr, fireReadyState } = portalPage(ctx, SCOPE_BODY);
+
+    opts.referenceCache = cacheFor(SCOPE_BODY, "EE-999");
     fireReadyState();
 
     expect(JSON.parse(xhr.responseText)).toEqual(SERVER_PAGE);

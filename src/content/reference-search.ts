@@ -24,6 +24,8 @@
 // panel wording; both read the constants and predicates from here.
 
 import {
+  EXTENSION_FILTER_FIELDS,
+  TOTAL_COUNT_FIELDS,
   filterName,
   filterRawValue,
   filtersOf,
@@ -47,18 +49,18 @@ export const REFERENCE_EXACT_MATCH_MODE = "equals";
  * (500) that is 40 sequential requests — the same order of work as
  * exporting the masa being searched, and the bound that keeps a
  * year-wide grid (ADR-0044) from turning one search box into an
- * unbounded crawl. The orchestration stops when the scanned count
- * reaches it; the panel says the result may be incomplete.
+ * unbounded crawl. The stop check rides between pages, so the page
+ * that crosses the bound is still pulled: the scan can land up to one
+ * page past it (20,500 rows / 41 requests worst case). The panel
+ * reports the scanned count it actually reached and says the result
+ * may be incomplete.
  */
 export const REFERENCE_SEARCH_MAX_SCANNED_ROWS = 20_000;
 
-/**
- * The properties `injectFilters` owns (scraper-xhr-patches.ts): the
- * extension's own filters are stripped before they are re-added, so a
- * scope signature must ignore them too — a body carrying our filter
- * and a body without it describe the same scope.
- */
-const EXTENSION_FILTER_FIELDS = ["Reference", "TaxInvoiceNumber"] as const;
+// The extension's own filter fields (`EXTENSION_FILTER_FIELDS`) and the
+// payload total spellings (`TOTAL_COUNT_FIELDS`) are read from
+// grid-request.ts — the one list both injection/signature and
+// parser/rewrite share, so neither pair can drift apart.
 
 /** Normalise a typed reference the way every search sends it: trimmed, uppercased (the server's Reference filter is case-sensitive). */
 export function normalizeReferenceSearchValue(value: unknown): string {
@@ -203,28 +205,12 @@ export function pageOfMatches(
 }
 
 /**
- * Row-count field names a grid payload may carry its total under —
- * the same spellings `readGridTotal` (scraper-xhr.ts) reads. Kept
- * here as a copy on purpose: this module is read by BOTH worlds, and
- * pulling the MAIN world's request helpers into the isolated bundle
- * for one list would couple them. `TotalRecords` is always set on a
- * rewritten payload even when the original carried none.
- */
-const TOTAL_COUNT_FIELDS = [
-  "Total",
-  "TotalRecords",
-  "TotalCount",
-  "Count",
-  "RecordsTotal",
-  "TotalRow",
-] as const;
-
-/**
  * The response object a rewritten grid answer carries: the original
  * payload with `Data` replaced by one page of the matches and every
  * total it carried set to the match count, so the portal's paginator
- * pages the matches instead of the scope. Null when the response is
- * not a rows payload — a body the portal must read untouched.
+ * pages the matches instead of the scope (`TotalRecords` is always
+ * set, even when the original carried no total). Null when the
+ * response is not a rows payload — a body the portal must read untouched.
  */
 export function filterGridPayloadObject(
   response: unknown,

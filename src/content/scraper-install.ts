@@ -497,43 +497,85 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
   // loop itself, with its progress sink translated so the panel is
   // told about a search, never about a scrape that is not running.
   referenceSearch = createReferenceSearch({
+    // The template is the portal's own grid request — last sent or
+    // next sent on its own. A search never elicits one by clicking the
+    // paginator (ADR-0046): with no template it reports and stops.
     waitForTemplate: async (isCancelled) => {
-      try {
-        const controller = new AbortController();
-        const watcher = setInterval(() => {
-          if (isCancelled()) controller.abort();
-        }, 250);
-        try {
-          return await makeInterceptRequest({ ...ctx, signal: controller.signal });
-        } catch {
-          return null;
-        } finally {
-          clearInterval(watcher);
+      const controller = new AbortController();
+      // Poll cancellation on the env's timers (ADR-0038) — the env
+      // offers no interval, so each round re-arms the next timeout.
+      let stopped = false;
+      let watcher: unknown;
+      const poll = (): void => {
+        if (stopped) return;
+        if (isCancelled()) {
+          controller.abort();
+          return;
         }
+        watcher = ctx.setTimeout(poll, 250);
+      };
+      watcher = ctx.setTimeout(poll, 250);
+      try {
+        return await makeInterceptRequest(
+          { ...ctx, signal: controller.signal },
+          { elicitCapture: false, reuseStaleCache: true },
+        );
       } catch {
         return null;
+      } finally {
+        stopped = true;
+        ctx.clearTimeout(watcher);
       }
     },
     probeExact: async (template) => {
       const page = await makeXhrRequestPage(template, { First: 0, Rows: 10 }, TIMEOUT);
       return page.rows.length > 0;
     },
-    fetchScopeRows: async (template, isCancelled, onProgress) => {
+    fetchScopeRows: async (template, shouldStop, onProgress) => {
       const step = getPaginateConfig(template.source, readPacingFromPageWorld()).step;
       const refCtx: OrchestrationContext = {
         ...ctx,
-        isStopRequested: isCancelled,
+        isStopRequested: shouldStop,
         sendToContent: (message) => {
           if (message.type === "SCRAPE_PROGRESS") onProgress(message.total);
         },
       };
-      const result = await scrapePaginated(template, step, refCtx);
-      return result.allData;
+      // The scan's scope is the masa/year/status the grid shows
+      // (ADR-0046). An active No. Faktur filter sits in filterState and
+      // send() would re-inject it into every scan page, silently
+      // narrowing the rows scanned while the scope signature ignores
+      // it — so hold it aside for the scan and put it back afterwards.
+      // (The Reference filter needs no holding: the search clears it
+      // itself before scanning, and the rewrite serves the matches.)
+      const invoiceFilter = filterState["TaxInvoiceNumber"];
+      delete filterState["TaxInvoiceNumber"];
+      try {
+        const result = await scrapePaginated(template, step, refCtx);
+        // Truncated when the server's own total says more rows exist
+        // than were collected — compared at the end, not the loop's
+        // sticky flag, which is set on every page still short of the
+        // total and would report a finished scan as cut short.
+        const serverShort =
+          result.expectedTotal !== null && result.allData.length < result.expectedTotal;
+        return { rows: result.allData, truncated: serverShort };
+      } finally {
+        // Restore only into an empty slot — a filter set while the
+        // scan ran is newer than the one held aside and must not be
+        // overwritten by it.
+        if (invoiceFilter && !filterState["TaxInvoiceNumber"]) {
+          filterState["TaxInvoiceNumber"] = invoiceFilter;
+        }
+      }
     },
     setExactFilter: (value) => {
       if (value) {
         filterState[REFERENCE_FIELD] = { value, matchMode: REFERENCE_EXACT_MATCH_MODE };
       } else {
+        delete filterState[REFERENCE_FIELD];
+      }
+    },
+    clearExactFilterIfCurrent: (value) => {
+      if (filterState[REFERENCE_FIELD]?.value === value) {
         delete filterState[REFERENCE_FIELD];
       }
     },

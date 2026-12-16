@@ -465,6 +465,171 @@ describe("scraper boot — wiring through the real prototypes", () => {
     expect(served.Payload.TotalRecords).toBe(2);
   });
 
+  it("holds the No. Faktur filter aside while scanning, and restores it afterwards (ADR-0046)", async () => {
+    const env = await bootScraper();
+
+    const masaBody = {
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00712", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    };
+
+    // An active No. Faktur filter first, so the captured template
+    // itself carries it — the shape the scan must not inherit.
+    env.dispatchFromContent({
+      type: "SET_SERVER_FILTER",
+      field: "TaxInvoiceNumber",
+      value: ["010.000-26.00000001"],
+    });
+    const template = new env.FakeXhr();
+    env.callOpen(template, GRID_URL);
+    env.callSend(template, JSON.stringify(masaBody));
+    template.responseText = JSON.stringify({ Payload: { Data: [ROW] } });
+    template.fire("load");
+
+    const until = async (pred: () => boolean): Promise<void> => {
+      for (let i = 0; i < 60; i++) {
+        if (pred()) return;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      throw new Error("condition not met");
+    };
+    const respondToLatest = (data: unknown[]): void => {
+      const xhr = env.instances.at(-1) as unknown as {
+        responseText: string;
+        onload: (() => void) | null;
+        fire: (type: string) => void;
+      };
+      xhr.responseText = JSON.stringify({ Payload: { Data: data } });
+      xhr.onload?.();
+      xhr.fire("load");
+    };
+    const sentFilters = (): Record<string, unknown>[] => {
+      const body = JSON.parse(String(env.sendCalls.at(-1)?.body)) as {
+        Filters?: Record<string, unknown>[];
+      };
+      return body.Filters ?? [];
+    };
+
+    const instancesBefore = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-030" });
+
+    // Probe misses, then the scan runs — with neither extension filter
+    // in its requests: the scope is masa/year/status only.
+    await until(() => env.instances.length > instancesBefore);
+    respondToLatest([]);
+    await until(() => env.instances.length > instancesBefore + 1);
+    const scanFilters = sentFilters();
+    expect(scanFilters).not.toContainEqual(expect.objectContaining({ PropertyName: "TaxInvoiceNumber" }));
+    expect(scanFilters).not.toContainEqual(expect.objectContaining({ PropertyName: "Reference" }));
+    respondToLatest([
+      { Reference: "EE-0300/09/26" },
+      { Reference: "XX-9999/01/26" },
+      { Reference: "EE-0301/09/26" },
+    ]);
+
+    await until(() => env.messages.some((m) => m.type === "REFERENCE_SEARCH_READY"));
+
+    // Afterwards the No. Faktur filter is back where the user left it,
+    // and the display request is still served from the scan.
+    const display = new env.FakeXhr();
+    env.callOpen(display, GRID_URL);
+    env.callSend(display, JSON.stringify(masaBody));
+    expect(sentFilters()).toContainEqual(
+      expect.objectContaining({ PropertyName: "TaxInvoiceNumber", Value: "010.000-26.00000001" }),
+    );
+    display.responseText = JSON.stringify({
+      Payload: { Data: [{ Reference: "UNRELATED/01/26" }], TotalRecords: 11 },
+    });
+    display.fire("readystatechange");
+    const served = JSON.parse(display.responseText) as { Payload: { Data: unknown[] } };
+    expect(served.Payload.Data).toEqual([
+      { Reference: "EE-0300/09/26" },
+      { Reference: "EE-0301/09/26" },
+    ]);
+  });
+
+  it("a superseded probe does not clear the newer search's exact filter (ADR-0046)", async () => {
+    const env = await bootScraper();
+
+    const masaBody = {
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00712", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    };
+    const template = new env.FakeXhr();
+    env.callOpen(template, GRID_URL);
+    env.callSend(template, JSON.stringify(masaBody));
+    template.responseText = JSON.stringify({ Payload: { Data: [ROW] } });
+    template.fire("load");
+
+    const until = async (pred: () => boolean): Promise<void> => {
+      for (let i = 0; i < 60; i++) {
+        if (pred()) return;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      throw new Error("condition not met");
+    };
+    const respondTo = (xhr: unknown, data: unknown[]): void => {
+      const target = xhr as {
+        responseText: string;
+        onload: (() => void) | null;
+        fire: (type: string) => void;
+      };
+      target.responseText = JSON.stringify({ Payload: { Data: data } });
+      target.onload?.();
+      target.fire("load");
+    };
+    const sentFilters = (): Record<string, unknown>[] => {
+      const body = JSON.parse(String(env.sendCalls.at(-1)?.body)) as {
+        Filters?: Record<string, unknown>[];
+      };
+      return body.Filters ?? [];
+    };
+
+    const instancesBefore = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-0100/09/26" });
+    await until(() => env.instances.length > instancesBefore);
+    const probeA = env.instances.at(-1);
+
+    // Search B supersedes A while A's probe is still in flight, and hits.
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-0200/09/26" });
+    await until(() => env.instances.length > instancesBefore + 1);
+    respondTo(env.instances.at(-1), [{ Reference: "EE-0200/09/26" }]);
+    await until(() =>
+      env.messages.some(
+        (m) => m.type === "REFERENCE_SEARCH_READY" && (m as { value?: unknown }).value === "EE-0200/09/26",
+      ),
+    );
+
+    // A's probe finally answers. Its retreat must not delete B's filter.
+    respondTo(probeA, [{ Reference: "EE-0100/09/26" }]);
+    await vi.advanceTimersByTimeAsync(200);
+
+    const display = new env.FakeXhr();
+    env.callOpen(display, GRID_URL);
+    env.callSend(display, JSON.stringify(masaBody));
+    expect(sentFilters()).toContainEqual(
+      expect.objectContaining({ PropertyName: "Reference", Value: "EE-0200/09/26", MatchMode: "equals" }),
+    );
+  });
+
+  it("cancels a search still waiting for a template silently, without probing (ADR-0046)", async () => {
+    const env = await bootScraper();
+    const instancesBefore = env.instances.length;
+
+    // No grid has been captured: the search waits for a portal-owned
+    // template (it never clicks the paginator to elicit one).
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-030" });
+    await vi.advanceTimersByTimeAsync(600);
+
+    env.dispatchFromContent({ type: "RESET_SCRAPER" });
+    for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(300);
+
+    expect(env.messages.filter((m) => String(m.type).startsWith("REFERENCE_SEARCH"))).toHaveLength(0);
+    expect(env.instances.length).toBe(instancesBefore);
+  });
+
   it("still rejects a filter message with the wrong direction", async () => {
     const env = await bootScraper();
 
