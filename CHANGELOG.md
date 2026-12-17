@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.4.0](https://github.com/allababbot/cindieh/compare/v2.3.0...v2.4.0) (2026-12-17)
+
+### Features
+
+* **content:** cache scanned scope rows for reference search (ADR-0046) ([90e5abe](https://github.com/allababbot/cindieh/commit/90e5abe7abbe212e03aca4cbd4164903ae56efad))
+* **content:** search the year for a filtered PDF download (ADR-0045) ([37963a2](https://github.com/allababbot/cindieh/commit/37963a2763aa810e187a990dbe5310a7cff1afb7))
+
+### Bug Fixes
+
+* **content:** address reference-search review findings (ADR-0046) ([62a21f2](https://github.com/allababbot/cindieh/commit/62a21f2175c1ea28f29c1b886ddc28c74260f871))
+* **content:** harden reference search against run conflicts (ADR-0046) ([60d03ae](https://github.com/allababbot/cindieh/commit/60d03aef1667f5ad76f400e95defa49aa63837a4))
+* **content:** restore reference prefix search after portal update (ADR-0046) ([fe557b3](https://github.com/allababbot/cindieh/commit/fe557b3b032ba435568044c966f7e7b60d6be30c))
+
 ## [2.3.0](https://github.com/allababbot/cindieh/compare/v2.2.0...v2.3.0) (2026-10-22)
 
 ### Features
