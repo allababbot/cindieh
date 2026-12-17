@@ -9,7 +9,11 @@ import {
   type ReferenceSearchDeps,
   type ScopeRowsResult,
 } from "../content/reference-search-run";
-import { referenceSearchScopeOf, REFERENCE_SEARCH_MAX_SCANNED_ROWS } from "../content/reference-search";
+import {
+  referenceSearchScopeOf,
+  REFERENCE_SEARCH_MAX_SCANNED_ROWS,
+  REFERENCE_SEARCH_SCAN_CACHE_TTL_MS,
+} from "../content/reference-search";
 import { parseGridBody } from "../content/grid-request";
 import type { CapturedRequest, ScrapeMessage } from "../content/scraper-types";
 
@@ -44,6 +48,8 @@ interface Harness {
   fetchScopeRows: ReturnType<typeof vi.fn<ReferenceSearchDeps["fetchScopeRows"]>>;
   waitForTemplate: ReturnType<typeof vi.fn<ReferenceSearchDeps["waitForTemplate"]>>;
   setBusy: (busy: boolean) => void;
+  /** Advance the injected clock so the scan cache's TTL can be exercised. */
+  advanceTime: (ms: number) => void;
   /** Simulate a Run adopting the displayed exact filter (the install wiring drops search ownership). */
   claimExactFilter: () => void;
 }
@@ -52,6 +58,7 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
   const emitted: ScrapeMessage[] = [];
   const exactFilter: Array<string | null> = [];
   let busy = false;
+  let currentTime = 1_000_000;
 
   const probeExact = vi.fn(async () => false);
   const fetchScopeRows = vi.fn(
@@ -85,6 +92,7 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
       }
     },
     isBusy: () => busy,
+    now: () => currentTime,
     emit: (msg) => {
       emitted.push(msg);
     },
@@ -101,6 +109,9 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
     waitForTemplate,
     setBusy: (next) => {
       busy = next;
+    },
+    advanceTime: (ms) => {
+      currentTime += ms;
     },
     claimExactFilter: () => {
       exactOwner = null;
@@ -449,5 +460,126 @@ describe("reference search — superseding", () => {
 
     expect(readyOf(h)).toBeUndefined();
     expect(h.search.cache()).toBeNull();
+  });
+});
+
+describe("reference search — short-lived scope scan cache", () => {
+  const OTHER_TEMPLATE = {
+    ...TEMPLATE,
+    rawBody: JSON.stringify({
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00701", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    }),
+  } as CapturedRequest;
+
+  it("a repeated search in the same scope reuses the scanned rows, while the exact probe still runs", async () => {
+    const h = makeHarness();
+    await h.search.start("EE-030");
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(1);
+    expect(h.probeExact).toHaveBeenCalledTimes(1);
+
+    await h.search.start("EE-030");
+
+    expect(h.probeExact).toHaveBeenCalledTimes(2);
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(1);
+    const readys = h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY");
+    expect(readys).toHaveLength(2);
+    expect(readys[1]).toMatchObject({
+      type: "REFERENCE_SEARCH_READY",
+      value: "EE-030",
+      mode: "client",
+      count: 2,
+      scanned: 3,
+      truncation: null,
+    });
+    expect(h.search.cache()).toMatchObject({ value: "EE-030", scanned: 3, truncation: null });
+    expect(h.exactFilter.at(-1)).toBeNull();
+  });
+
+  it("serves a different prefix from the same cached scope without scanning again", async () => {
+    const h = makeHarness();
+    await h.search.start("EE-030");
+    await h.search.start("EE-0301");
+
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(1);
+    const readys = h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY");
+    expect(readys.at(-1)).toMatchObject({ value: "EE-0301", mode: "client", count: 1 });
+    expect(h.search.cache()?.matches).toEqual([SCOPE_ROWS[2]]);
+  });
+
+  it("keeps a truncated scan's cause when serving it from cache", async () => {
+    const fetchScopeRows = vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(async (_t, _c, onProgress) => {
+      onProgress(SCOPE_ROWS.length);
+      return { rows: SCOPE_ROWS, truncated: true };
+    });
+    const h = makeHarness({ fetchScopeRows });
+    await h.search.start("EE-030");
+    await h.search.start("EE-030");
+
+    expect(fetchScopeRows).toHaveBeenCalledTimes(1);
+    const readys = h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY");
+    expect(readys).toHaveLength(2);
+    expect(readys[1]).toMatchObject({ mode: "client", count: 2, truncation: "server" });
+  });
+
+  it("re-scans once the TTL has expired", async () => {
+    const h = makeHarness();
+    await h.search.start("EE-030");
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(1);
+
+    h.advanceTime(REFERENCE_SEARCH_SCAN_CACHE_TTL_MS);
+    await h.search.start("EE-030");
+
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(2);
+  });
+
+  it("re-scans when the grid's scope changed (a different template)", async () => {
+    const waitForTemplate = vi
+      .fn<ReferenceSearchDeps["waitForTemplate"]>()
+      .mockResolvedValueOnce(TEMPLATE)
+      .mockResolvedValueOnce(OTHER_TEMPLATE);
+    const h = makeHarness({ waitForTemplate });
+
+    await h.search.start("EE-030");
+    await h.search.start("EE-030");
+
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(2);
+    expect(h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY")).toHaveLength(2);
+  });
+
+  it("cancel() drops the cached rows as well as the served result", async () => {
+    const h = makeHarness();
+    await h.search.start("EE-030");
+    h.search.cancel();
+    expect(h.search.cache()).toBeNull();
+
+    await h.search.start("EE-030");
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(2);
+  });
+
+  it("invalidateScanCache drops the rows but leaves the served result", async () => {
+    const h = makeHarness();
+    await h.search.start("EE-030");
+
+    h.search.invalidateScanCache();
+
+    expect(h.search.cache()).toMatchObject({ value: "EE-030", scanned: 3 });
+    await h.search.start("EE-030");
+    expect(h.fetchScopeRows).toHaveBeenCalledTimes(2);
+  });
+
+  it("observeCaptured keeps the rows for the same scope and drops them for another", async () => {
+    const same = makeHarness();
+    await same.search.start("EE-030");
+    same.search.observeCaptured(TEMPLATE);
+    await same.search.start("EE-030");
+    expect(same.fetchScopeRows).toHaveBeenCalledTimes(1);
+
+    const moved = makeHarness();
+    await moved.search.start("EE-030");
+    moved.search.observeCaptured(OTHER_TEMPLATE);
+    await moved.search.start("EE-030");
+    expect(moved.fetchScopeRows).toHaveBeenCalledTimes(2);
   });
 });

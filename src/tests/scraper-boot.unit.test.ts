@@ -700,6 +700,100 @@ describe("scraper boot — wiring through the real prototypes", () => {
     expect(env.instances.length).toBe(instancesBefore);
   });
 
+  it("reuses the last scope scan for a repeated search, invalidated by a filter or scope change (ADR-0046)", async () => {
+    const env = await bootScraper();
+    const masaBody = {
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00712", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    };
+    const otherMasaBody = {
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00701", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    };
+    const capture = (body: unknown): void => {
+      const grid = new env.FakeXhr();
+      env.callOpen(grid, GRID_URL);
+      env.callSend(grid, JSON.stringify(body));
+      grid.responseText = JSON.stringify({ Payload: { Data: [ROW] } });
+      grid.fire("load");
+    };
+    const until = async (pred: () => boolean): Promise<void> => {
+      for (let i = 0; i < 60; i++) {
+        if (pred()) return;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      throw new Error("condition not met");
+    };
+    const respondToLatest = (data: unknown[]): void => {
+      const xhr = env.instances.at(-1) as unknown as {
+        responseText: string;
+        onload: (() => void) | null;
+        fire: (type: string) => void;
+      };
+      xhr.responseText = JSON.stringify({ Payload: { Data: data } });
+      xhr.onload?.();
+      xhr.fire("load");
+    };
+    const readys = () =>
+      env.messages.filter((m) => m.type === "REFERENCE_SEARCH_READY") as Array<Record<string, unknown>>;
+    const scanRows = [
+      { Reference: "EE-0300/09/26" },
+      { Reference: "XX-9999/01/26" },
+      { Reference: "EE-0301/09/26" },
+    ];
+
+    capture(masaBody);
+
+    // First search: probe misses, then the scope is scanned once.
+    const afterCapture = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-030" });
+    await until(() => env.instances.length > afterCapture);
+    respondToLatest([]);
+    await until(() => env.instances.length > afterCapture + 1);
+    respondToLatest(scanRows);
+    await until(() => readys().length === 1);
+    expect(readys()[0]).toMatchObject({ value: "EE-030", mode: "client", count: 2, scanned: 3 });
+
+    // A refined prefix in the SAME scope probes the server (which misses)
+    // but is served from the cached scan with no second scan request.
+    const afterFirst = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-0301" });
+    await until(() => env.instances.length > afterFirst);
+    respondToLatest([]);
+    await until(() => readys().length === 2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(env.instances.length).toBe(afterFirst + 1);
+    expect(readys()[1]).toMatchObject({ value: "EE-0301", mode: "client", count: 1, scanned: 3 });
+
+    // A legacy Reference filter invalidates the cached rows: the next
+    // search scans again.
+    env.dispatchFromContent({ type: "SET_SERVER_FILTER", field: "Reference", value: "ZZ-9999" });
+    // The legacy filter change clears the captured template; the portal's
+    // next grid load supplies the one the next search waits for.
+    capture(masaBody);
+    const afterFilter = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-030" });
+    await until(() => env.instances.length > afterFilter);
+    respondToLatest([]);
+    await until(() => env.instances.length > afterFilter + 1);
+    respondToLatest(scanRows);
+    await until(() => readys().length === 3);
+    expect(readys()[2]).toMatchObject({ value: "EE-030", mode: "client", count: 2 });
+
+    // A portal grid request for a DIFFERENT scope drops the cache too.
+    capture(otherMasaBody);
+    const afterMoved = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-030" });
+    await until(() => env.instances.length > afterMoved);
+    respondToLatest([]);
+    await until(() => env.instances.length > afterMoved + 1);
+    respondToLatest(scanRows);
+    await until(() => readys().length === 4);
+    expect(readys()[3]).toMatchObject({ value: "EE-030", mode: "client", count: 2 });
+  });
+
   it("still rejects a filter message with the wrong direction", async () => {
     const env = await bootScraper();
 

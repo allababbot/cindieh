@@ -23,6 +23,7 @@ import { debugLog } from "./debug";
 import { parseGridBody } from "./grid-request";
 import {
   REFERENCE_SEARCH_MAX_SCANNED_ROWS,
+  REFERENCE_SEARCH_SCAN_CACHE_TTL_MS,
   filterRowsByReferencePrefix,
   normalizeReferenceSearchValue,
   referenceSearchScopeOf,
@@ -119,6 +120,8 @@ export interface ReferenceSearchDeps {
   clearExactFilterIfCurrent: (value: string, token: number) => void;
   /** True while a Run owns the page — a search must not fetch beside one. */
   isBusy: () => boolean;
+  /** Clock for the scan cache's short TTL (injected so unit tests control it). */
+  now: () => number;
   /** Tell the isolated world what the panel should say. */
   emit: (msg: ScrapeMessage) => void;
 }
@@ -126,10 +129,42 @@ export interface ReferenceSearchDeps {
 export interface ReferenceSearchHandle {
   /** Search for a (normalised inside) value; "" clears the search. Never rejects. */
   start(value: string): Promise<void>;
-  /** Supersede whatever is in flight and drop the cache. The exact filter is left alone. */
+  /** Supersede whatever is in flight and drop the served result and the scan cache. The exact filter is left alone. */
   cancel(): void;
+  /** Drop the cached scope rows (filter changes make them stale), keeping any served result. */
+  invalidateScanCache(): void;
+  /**
+   * A portal grid request was captured: keep the cached scope rows only
+   * when the request still describes the same scope; a different scope
+   * (the user moved the grid's filters) drops them.
+   */
+  observeCaptured(template: CapturedRequest): void;
   /** The client-side result the grid rewrite serves, or null outside one. */
   cache(): ReferenceSearchCache | null;
+}
+
+/**
+ * The in-memory rows of the last client scan, keyed by the scope they
+ * were fetched for. One entry only: memory stays bounded to one scope's
+ * rows (at most the scan cap) and the TTL keeps the data fresh enough for
+ * repeated searches in the same grid view.
+ */
+interface CachedScopeScan {
+  /** source + url + scope signature: a different grid/scope never hits it. */
+  key: string;
+  /** The scope signature alone (what the grid rewrite compares against). */
+  scope: string;
+  rows: Record<string, unknown>[];
+  scanned: number;
+  truncation: ReferenceSearchTruncation;
+  storedAt: number;
+}
+
+/** The cache key for one template: the grid it belongs to plus its filter scope. */
+function scanCacheKeyOf(template: CapturedRequest): string {
+  const scope = referenceSearchScopeOf(parseGridBody(template.rawBody));
+  if (!scope) return "";
+  return `${template.source}\n${template.url}\n${scope}`;
 }
 
 export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearchHandle {
@@ -138,6 +173,9 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
   // run identity uses (ADR-0010) without borrowing a Run it is not.
   let token = 0;
   let activeCache: ReferenceSearchCache | null = null;
+  // The last scanned scope's rows, kept for a short window so a repeated
+  // or refined prefix search on the same grid view does not rescan it.
+  let scanCache: CachedScopeScan | null = null;
   // The probe request currently in flight, aborted the moment this
   // search is superseded or cancelled so it does not hold a request
   // open (and its exact filter in place) until the timeout.
@@ -155,6 +193,30 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
       reason: "busy",
       message:
         "Pencarian Referensi tidak dapat dijalankan saat proses lain sedang berjalan. Coba lagi setelah proses selesai.",
+    });
+  };
+
+  const publishClientResult = (
+    value: string,
+    rows: readonly Record<string, unknown>[],
+    scope: string,
+    scanned: number,
+    truncation: ReferenceSearchTruncation,
+  ): void => {
+    activeCache = {
+      value,
+      matches: filterRowsByReferencePrefix(rows, value),
+      scope,
+      scanned,
+      truncation,
+    };
+    deps.emit({
+      type: "REFERENCE_SEARCH_READY",
+      value,
+      mode: "client",
+      count: activeCache.matches.length,
+      scanned,
+      truncation,
     });
   };
 
@@ -198,6 +260,9 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
         return;
       }
 
+      const templateScope = referenceSearchScopeOf(parseGridBody(template.rawBody));
+      const cacheKey = scanCacheKeyOf(template);
+
       // 1. The exact probe: a full typed reference is the server's to
       //    answer, in one request, including its pagination.
       deps.setExactFilter(value, myToken);
@@ -239,9 +304,23 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
       }
 
       // 2. The client scan: the scope's rows, page by page, matched
-      //    here. The cap rides in the stop check, so the fetch stops
-      //    itself once enough rows have been pulled.
+      //    here. A recent scan of the SAME scope is reused instead of
+      //    fetching it again (ADR-0046); the exact probe above still
+      //    ran, because a full reference is the server's to answer. The
+      //    cap rides in the stop check, so the fetch stops itself once
+      //    enough rows have been pulled.
       deps.setExactFilter(null, myToken);
+      const cached =
+        cacheKey && scanCache && scanCache.key === cacheKey &&
+        deps.now() - scanCache.storedAt < REFERENCE_SEARCH_SCAN_CACHE_TTL_MS
+          ? scanCache
+          : null;
+      if (cached) {
+        debugLog(`Reference search "${value}" served from cached scope scan`);
+        publishClientResult(value, cached.rows, cached.scope, cached.scanned, cached.truncation);
+        return;
+      }
+
       let scanned = 0;
       const atCap = (): boolean => isCancelled() || deps.isBusy() || scanned >= REFERENCE_SEARCH_MAX_SCANNED_ROWS;
       const scope = await deps.fetchScopeRows(template, atCap, (count) => {
@@ -263,21 +342,17 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
         : scope.truncated
           ? "server"
           : null;
-      activeCache = {
-        value,
-        matches: filterRowsByReferencePrefix(rows, value),
-        scope: referenceSearchScopeOf(parseGridBody(template.rawBody)),
-        scanned: scannedTotal,
-        truncation,
-      };
-      deps.emit({
-        type: "REFERENCE_SEARCH_READY",
-        value,
-        mode: "client",
-        count: activeCache.matches.length,
-        scanned: activeCache.scanned,
-        truncation: activeCache.truncation,
-      });
+      if (cacheKey) {
+        scanCache = {
+          key: cacheKey,
+          scope: templateScope,
+          rows,
+          scanned: scannedTotal,
+          truncation,
+          storedAt: deps.now(),
+        };
+      }
+      publishClientResult(value, rows, templateScope, scannedTotal, truncation);
     } catch (err) {
       if (isCancelled()) return;
       activeCache = null;
@@ -297,6 +372,15 @@ export function createReferenceSearch(deps: ReferenceSearchDeps): ReferenceSearc
       token++;
       abortActiveProbe();
       activeCache = null;
+      scanCache = null;
+    },
+    invalidateScanCache(): void {
+      scanCache = null;
+    },
+    observeCaptured(template: CapturedRequest): void {
+      if (scanCache && scanCacheKeyOf(template) !== scanCache.key) {
+        scanCache = null;
+      }
     },
     cache(): ReferenceSearchCache | null {
       return activeCache;

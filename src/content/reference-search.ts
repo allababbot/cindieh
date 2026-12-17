@@ -57,6 +57,17 @@ export const REFERENCE_EXACT_MATCH_MODE = "equals";
  */
 export const REFERENCE_SEARCH_MAX_SCANNED_ROWS = 20_000;
 
+/**
+ * How long (ms) the MAIN world keeps the rows of the last scanned scope
+ * so a repeated or refined search in the SAME scope does not rescan it.
+ * A short window on purpose: Coretax data changes server-side and the
+ * page world cannot observe every change, so freshness is bounded by
+ * this TTL (plus invalidation on scope/filter/Run/reset changes). The
+ * exact probe still runs on every search — only the client scan is
+ * cached.
+ */
+export const REFERENCE_SEARCH_SCAN_CACHE_TTL_MS = 60_000;
+
 // The extension's own filter fields (`EXTENSION_FILTER_FIELDS`) and the
 // payload total spellings (`TOTAL_COUNT_FIELDS`) are read from
 // grid-request.ts — the one list both injection/signature and

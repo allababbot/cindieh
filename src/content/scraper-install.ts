@@ -341,8 +341,10 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         }
         // A legacy filter message is not the reference search, so it
         // takes the Reference filter's ownership away from any search
-        // whose probe is still in flight.
+        // whose probe is still in flight; it also makes the cached
+        // scope rows stale (ADR-0046).
         if (field === REFERENCE_FIELD) exactFilterOwner = null;
+        referenceSearch?.invalidateScanCache();
       },
 
       START_REFERENCE_SEARCH: (msg) => {
@@ -357,6 +359,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         if (Array.isArray(fields)) {
           fields.forEach((f: string) => delete filterState[f]);
           if (fields.includes(REFERENCE_FIELD)) exactFilterOwner = null;
+          referenceSearch?.invalidateScanCache();
         }
       },
     },
@@ -598,6 +601,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
       }
     },
     isBusy: () => runs.isRunning(),
+    now: () => Date.now(),
     emit: sendToContent,
   });
 
@@ -631,6 +635,11 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
       // keeps working, so `scraper-install.unit.test.ts` pins it.
       lastCaptured = captured;
       lastCapturedTime = Date.now();
+      // A captured request from a DIFFERENT scope means the grid moved
+      // (masa/year/status changed): the cached scan rows are stale. A
+      // same-scope capture — including the portal request serving our
+      // own search result — leaves them in place until the TTL.
+      referenceSearch?.observeCaptured(captured);
       // Capture subscribers are one-shot: taken, then drained.
       const subs = [...captureSubscribers];
       captureSubscribers.length = 0;
