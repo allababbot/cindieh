@@ -208,8 +208,11 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     // A Run and a reference scan fetch the same grid: the scan stops
     // and its served result goes with it (ADR-0046). The exact filter
     // a probe hit left behind is NOT cleared here — a Run started
-    // from a grid filtered to one reference still scrapes that grid.
+    // from a grid filtered to one reference still scrapes that grid —
+    // but the Run now owns it, so a superseded probe's late retreat
+    // must not clear the filter this Run is scraping with.
     referenceSearch?.cancel();
+    exactFilterOwner = null;
     const page = location.href;
     const isCurrent = () => run.isCurrent() && location.href === page;
     const runCtx: ScraperContext = {
@@ -274,6 +277,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         for (const key of Object.keys(filterState)) {
           delete filterState[key];
         }
+        exactFilterOwner = null;
         debugLog("Scraper state reset via RESET_SCRAPER");
       },
 
@@ -335,6 +339,10 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         } else {
           delete filterState[field];
         }
+        // A legacy filter message is not the reference search, so it
+        // takes the Reference filter's ownership away from any search
+        // whose probe is still in flight.
+        if (field === REFERENCE_FIELD) exactFilterOwner = null;
       },
 
       START_REFERENCE_SEARCH: (msg) => {
@@ -348,6 +356,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         const { fields } = msg;
         if (Array.isArray(fields)) {
           fields.forEach((f: string) => delete filterState[f]);
+          if (fields.includes(REFERENCE_FIELD)) exactFilterOwner = null;
         }
       },
     },
@@ -488,6 +497,12 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
   const captureSubscribers: ((req: CapturedRequest) => void)[] = [];
   let lastCaptured: CapturedRequest | null = null;
   let lastCapturedTime = 0;
+  // Which writer owns filterState.Reference: the token of the search
+  // that set it, or null once a Run adopted the filter, a legacy filter
+  // message changed it, or it was cleared. A superseded probe clears
+  // the exact filter only while its own search still owns it, so a late
+  // retreat cannot delete a newer search's filter or a Run's (ADR-0046).
+  let exactFilterOwner: number | null = null;
 
   // ── Client-side reference search (ADR-0046) ──────────────────────────────
   // The orchestration lives in reference-search-run.ts; what is bound
@@ -527,8 +542,8 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         ctx.clearTimeout(watcher);
       }
     },
-    probeExact: async (template) => {
-      const page = await makeXhrRequestPage(template, { First: 0, Rows: 10 }, TIMEOUT);
+    probeExact: async (template, _value, signal) => {
+      const page = await makeXhrRequestPage(template, { First: 0, Rows: 10 }, TIMEOUT, signal);
       return page.rows.length > 0;
     },
     fetchScopeRows: async (template, shouldStop, onProgress) => {
@@ -567,16 +582,19 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         }
       }
     },
-    setExactFilter: (value) => {
+    setExactFilter: (value, token) => {
       if (value) {
         filterState[REFERENCE_FIELD] = { value, matchMode: REFERENCE_EXACT_MATCH_MODE };
+        exactFilterOwner = token;
       } else {
         delete filterState[REFERENCE_FIELD];
+        exactFilterOwner = null;
       }
     },
-    clearExactFilterIfCurrent: (value) => {
-      if (filterState[REFERENCE_FIELD]?.value === value) {
+    clearExactFilterIfCurrent: (value, token) => {
+      if (exactFilterOwner === token && filterState[REFERENCE_FIELD]?.value === value) {
         delete filterState[REFERENCE_FIELD];
+        exactFilterOwner = null;
       }
     },
     isBusy: () => runs.isRunning(),

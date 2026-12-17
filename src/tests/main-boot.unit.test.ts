@@ -593,7 +593,7 @@ describe("main boot — reference search", () => {
         mode: "client",
         count: 2,
         scanned: 3,
-        truncated: false,
+        truncation: null,
         direction: "FROM_PAGE",
         token: env.token(),
       },
@@ -624,14 +624,14 @@ describe("main boot — reference search", () => {
       mode: "client",
       count: 0,
       scanned: 3,
-      truncated: false,
+      truncation: null,
     });
     expect(env.doc.getElementById("ch-f-status")!.textContent).toContain("tidak ditemukan");
     vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
     expect(cari.click).toHaveBeenCalledTimes(1);
   });
 
-  it("reports a truncated zero-match as possibly incomplete, never as a proven miss", async () => {
+  it("reports a cap-truncated zero-match as possibly incomplete, never as a proven miss", async () => {
     const { env, cari } = await bootOutputTax();
 
     env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "EE-0300" } });
@@ -644,7 +644,7 @@ describe("main boot — reference search", () => {
         mode: "client",
         count: 0,
         scanned: 20000,
-        truncated: true,
+        truncation: "cap",
         direction: "FROM_PAGE",
         token: env.token(),
       },
@@ -653,6 +653,34 @@ describe("main boot — reference search", () => {
     const status = env.doc.getElementById("ch-f-status")!.textContent;
     expect(status).toContain("belum lengkap");
     expect(status).toContain("Persempit dengan memilih masa pajak");
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).toHaveBeenCalledTimes(1);
+  });
+
+  it("blames the server's short fetch, not the scan cap, when the server total cut it short", async () => {
+    const { env, cari } = await bootOutputTax();
+
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "EE-0300" } });
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_READY",
+        value: "EE-0300",
+        mode: "client",
+        count: 2,
+        scanned: 350,
+        truncation: "server",
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
+
+    const status = env.doc.getElementById("ch-f-status")!.textContent;
+    expect(status).toContain("portal mengirim lebih sedikit baris");
+    expect(status).toContain("Hasil mungkin belum lengkap");
+    expect(status).not.toContain("batas pencarian");
+    expect(status).not.toContain("Persempit");
     vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
     expect(cari.click).toHaveBeenCalledTimes(1);
   });
@@ -671,7 +699,7 @@ describe("main boot — reference search", () => {
         mode: "client",
         count: 2,
         scanned: 3,
-        truncated: false,
+        truncation: null,
         direction: "FROM_PAGE",
         token: env.token(),
       },
@@ -687,11 +715,48 @@ describe("main boot — reference search", () => {
         token: env.token(),
       },
     });
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_ERROR",
+        value: "EE-0300",
+        message: "Data grid belum tersedia.",
+        reason: "no-template",
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
 
     vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
     expect(cari.click).not.toHaveBeenCalled();
     expect(env.doc.getElementById("ch-f-status")!.textContent).not.toContain("baris ditemukan");
     expect(env.doc.getElementById("ch-f-status")!.textContent).not.toContain("500 baris diperiksa");
+    expect(env.doc.getElementById("ch-f-status")!.textContent).not.toContain("belum tersedia");
+    runLifecycle.reset();
+  });
+
+  it("still shows the busy refusal while a Run owns the page", async () => {
+    const { env } = await bootOutputTax();
+    const { runLifecycle } = await import("../content/run-lifecycle");
+    runLifecycle.begin("scrape");
+
+    env.fire("message", {
+      source: env.win,
+      origin: PORTAL_ORIGIN,
+      data: {
+        type: "REFERENCE_SEARCH_ERROR",
+        value: "EE-0300",
+        message: "Pencarian Referensi tidak dapat dijalankan saat proses lain sedang berjalan.",
+        reason: "busy",
+        direction: "FROM_PAGE",
+        token: env.token(),
+      },
+    });
+
+    expect(env.doc.getElementById("ch-f-status")!.textContent).toContain(
+      "tidak dapat dijalankan saat proses lain sedang berjalan",
+    );
     runLifecycle.reset();
   });
 
@@ -706,6 +771,7 @@ describe("main boot — reference search", () => {
         type: "REFERENCE_SEARCH_ERROR",
         value: "EE-0300",
         message: "Data grid belum tersedia.",
+        reason: "no-template",
         direction: "FROM_PAGE",
         token: env.token(),
       },
@@ -728,7 +794,7 @@ describe("main boot — reference search", () => {
         mode: "client",
         count: 1,
         scanned: 1,
-        truncated: false,
+        truncation: null,
         direction: "FROM_PAGE",
         token: "spoofed",
       },
@@ -747,6 +813,26 @@ describe("main boot — reference search", () => {
     expect(starts.map((m) => m.data.value)).toEqual([""]);
     vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
     expect(cari.click).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not click Cari when the box is emptied during a Run or a Run starts before the click", async () => {
+    const { env, cari } = await bootOutputTax();
+    const { runLifecycle } = await import("../content/run-lifecycle");
+
+    // Emptied while a Run owns the page: the message still goes out so
+    // the MAIN world can refuse it with one sentence, but nothing clicks.
+    runLifecycle.begin("scrape");
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "" } });
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).not.toHaveBeenCalled();
+    runLifecycle.reset();
+
+    // Emptied while idle, then a Run starts inside the click delay.
+    env.fireDoc("keyup", { key: "Enter", target: { id: "ch-grid-filter-reference", value: "" } });
+    runLifecycle.begin("scrape");
+    vi.advanceTimersByTime(SEARCH_CLICK_DELAY_MS);
+    expect(cari.click).not.toHaveBeenCalled();
+    runLifecycle.reset();
   });
 });
 
@@ -1809,7 +1895,7 @@ describe("main boot — the in-page event seam", () => {
     // dropped while a Run owns the page (ADR-0046), so only a message
     // sent afterwards can prove the loop survived.
     run.reset();
-    fromPage(env, { type: "REFERENCE_SEARCH_READY", value: "EE-0300", mode: "client", count: 0, scanned: 1, truncated: false });
+    fromPage(env, { type: "REFERENCE_SEARCH_READY", value: "EE-0300", mode: "client", count: 0, scanned: 1, truncation: null });
     expect(status(env)).toContain("EE-0300");
   });
 

@@ -121,6 +121,7 @@ export function createActionDeps(getExportMode: () => ExportMode): ActionDeps {
  */
 export function triggerSearch(
   scheduleDelay: (fn: () => void, ms: number) => unknown = setTimeout,
+  shouldClick: () => boolean = () => true,
 ): void {
   const searchBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
     // Ignore Cindieh's own injected buttons (they use pi-search/pi-refresh icons)
@@ -132,7 +133,9 @@ export function triggerSearch(
 
   if (searchBtn) {
     debugLog("Triggering search via button:", searchBtn.textContent?.trim());
-    scheduleDelay(() => searchBtn.click(), SEARCH_CLICK_DELAY_MS);
+    scheduleDelay(() => {
+      if (shouldClick()) searchBtn.click();
+    }, SEARCH_CLICK_DELAY_MS);
   } else {
     debugWarn("Could not find search/refresh button");
   }

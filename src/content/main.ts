@@ -445,8 +445,11 @@ const pageMessageDispatcher = createMessageDispatcher({
     // Search reports carry no runId (bridge accepts them unscoped), and
     // a Run starting cancels the scan in the MAIN world — but a report
     // already posted cannot be recalled. While a Run owns the page a
-    // stale report must neither click Cari nor overwrite its status
-    // line, so all three handlers drop it (ADR-0046 lifecycle).
+    // stale progress or ready report must neither click Cari nor
+    // overwrite its status line, so both handlers drop it; an error is
+    // dropped too except the `busy` refusal, which answers a search the
+    // user just asked for and is the one sentence still shown
+    // (ADR-0046 lifecycle).
     REFERENCE_SEARCH_PROGRESS: (msg) => {
       if (runLifecycle.isRunning()) return;
       updatePanelStatus(
@@ -461,14 +464,24 @@ const pageMessageDispatcher = createMessageDispatcher({
       // does the showing; in `client` mode the scanned matches are
       // served into that same request (ADR-0046). A zero count is a
       // miss the grid shows as an empty result, not a stale page —
-      // unless the scan stopped at the cap, where zero matches in the
-      // rows pulled prove nothing about the rows never reached.
-      triggerSearch();
-      if (msg.mode === "client" && msg.truncated) {
+      // unless the scan came up short, where zero matches in the rows
+      // pulled prove nothing about the rows never reached. The wording
+      // names the bound that fired: the scan cap (narrowing the masa is
+      // the remedy) or a server-side short fetch (narrowing would not
+      // change it).
+      const clickWhenIdle = (): boolean => !runLifecycle.isRunning();
+      triggerSearch(undefined, clickWhenIdle);
+      if (msg.mode === "client" && msg.truncation === "cap") {
         updatePanelStatus(
           msg.count === 0
             ? `Referensi "${msg.value}" tidak ditemukan dalam ${msg.scanned} baris yang diperiksa, tetapi pencarian berhenti di batas pencarian — hasil mungkin belum lengkap. Persempit dengan memilih masa pajak.`
             : `Referensi "${msg.value}": ${msg.count} baris ditemukan, tetapi pencarian berhenti setelah ${msg.scanned} baris diperiksa (batas pencarian). Hasil mungkin belum lengkap — persempit dengan memilih masa pajak.`,
+        );
+      } else if (msg.mode === "client" && msg.truncation === "server") {
+        updatePanelStatus(
+          msg.count === 0
+            ? `Referensi "${msg.value}" tidak ditemukan dalam ${msg.scanned} baris yang diperiksa, tetapi portal mengirim lebih sedikit baris dari totalnya — hasil mungkin belum lengkap.`
+            : `Referensi "${msg.value}": ${msg.count} baris ditemukan dari ${msg.scanned} baris yang diperiksa, tetapi portal mengirim lebih sedikit baris dari totalnya. Hasil mungkin belum lengkap.`,
         );
       } else if (msg.count === 0) {
         updatePanelStatus(`Referensi "${msg.value}" tidak ditemukan.`);
@@ -480,7 +493,11 @@ const pageMessageDispatcher = createMessageDispatcher({
     },
 
     REFERENCE_SEARCH_ERROR: (msg) => {
-      if (runLifecycle.isRunning()) return;
+      // A refusal (`busy`) answers a search asked FOR while a Run owns
+      // the page, so it must still be shown; any other error belongs to
+      // a search the Run already cancelled and would overwrite its
+      // status line (ADR-0046).
+      if (runLifecycle.isRunning() && msg.reason !== "busy") return;
       updatePanelStatus(String(msg.message));
     },
   }, isAcceptedPageMessage),
@@ -505,8 +522,14 @@ function searchReference(value: string): void {
   const normalized = normalizeReferenceSearchValue(value);
   postToScraper({ type: "START_REFERENCE_SEARCH", value: normalized });
 
+  // Clearing is the one case that goes straight to the click: the MAIN
+  // world has dropped its filter and cache, and the portal reloads
+  // unfiltered. Never into a Run — the Run owns the filter a clear
+  // would delete and the grid request its next page is waiting on.
+  // The guard runs again at click time, because a Run can start during
+  // the click delay (ADR-0046).
   if (normalized === "") {
-    triggerSearch();
+    triggerSearch(undefined, () => !runLifecycle.isRunning());
   }
 }
 

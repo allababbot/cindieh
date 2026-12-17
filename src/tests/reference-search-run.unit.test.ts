@@ -44,6 +44,8 @@ interface Harness {
   fetchScopeRows: ReturnType<typeof vi.fn<ReferenceSearchDeps["fetchScopeRows"]>>;
   waitForTemplate: ReturnType<typeof vi.fn<ReferenceSearchDeps["waitForTemplate"]>>;
   setBusy: (busy: boolean) => void;
+  /** Simulate a Run adopting the displayed exact filter (the install wiring drops search ownership). */
+  claimExactFilter: () => void;
 }
 
 function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
@@ -65,17 +67,20 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
   const waitForTemplate = vi.fn(async () => TEMPLATE);
 
   let currentExact: string | null = null;
+  let exactOwner: number | null = null;
   const deps: ReferenceSearchDeps = {
     waitForTemplate,
     probeExact,
     fetchScopeRows,
-    setExactFilter: (value) => {
+    setExactFilter: (value, owner) => {
       currentExact = value;
+      exactOwner = value === null ? null : owner;
       exactFilter.push(value);
     },
-    clearExactFilterIfCurrent: (value) => {
-      if (currentExact === value) {
+    clearExactFilterIfCurrent: (value, owner) => {
+      if (exactOwner === owner && currentExact === value) {
         currentExact = null;
+        exactOwner = null;
         exactFilter.push(null);
       }
     },
@@ -96,6 +101,9 @@ function makeHarness(overrides: Partial<ReferenceSearchDeps> = {}): Harness {
     waitForTemplate,
     setBusy: (next) => {
       busy = next;
+    },
+    claimExactFilter: () => {
+      exactOwner = null;
     },
   };
 }
@@ -131,13 +139,13 @@ describe("reference search — exact probe first", () => {
       mode: "client",
       count: 2,
       scanned: 3,
-      truncated: false,
+      truncation: null,
     });
     expect(h.exactFilter).toEqual(["EE-030", null]);
     expect(h.search.cache()).toMatchObject({
       value: "EE-030",
       scanned: 3,
-      truncated: false,
+      truncation: null,
       scope: referenceSearchScopeOf(parseGridBody(TEMPLATE.rawBody)),
     });
     expect(h.search.cache()?.matches).toEqual([SCOPE_ROWS[0], SCOPE_ROWS[2]]);
@@ -164,7 +172,7 @@ describe("reference search — exact probe first", () => {
 });
 
 describe("reference search — bounds and failures", () => {
-  it("marks the result truncated when the fetch itself ended short (server-capped page), below the cap", async () => {
+  it("names the server-side short fetch as the truncation cause when below the cap", async () => {
     const h = makeHarness({
       fetchScopeRows: vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(async (_t, _c, onProgress) => {
         onProgress(SCOPE_ROWS.length);
@@ -176,12 +184,12 @@ describe("reference search — bounds and failures", () => {
       mode: "client",
       count: 2,
       scanned: SCOPE_ROWS.length,
-      truncated: true,
+      truncation: "server",
     });
-    expect(h.search.cache()?.truncated).toBe(true);
+    expect(h.search.cache()?.truncation).toBe("server");
   });
 
-  it("marks the result truncated when the scan reaches the cap", async () => {
+  it("names the scan cap as the truncation cause when the scan reaches it", async () => {
     const h = makeHarness({
       fetchScopeRows: vi.fn<ReferenceSearchDeps["fetchScopeRows"]>(async (_t, _c, onProgress) => {
         onProgress(REFERENCE_SEARCH_MAX_SCANNED_ROWS);
@@ -193,9 +201,9 @@ describe("reference search — bounds and failures", () => {
       mode: "client",
       count: 2,
       scanned: REFERENCE_SEARCH_MAX_SCANNED_ROWS,
-      truncated: true,
+      truncation: "cap",
     });
-    expect(h.search.cache()?.truncated).toBe(true);
+    expect(h.search.cache()?.truncation).toBe("cap");
   });
 
   it("refuses to start while a Run owns the page, without touching the template", async () => {
@@ -203,10 +211,26 @@ describe("reference search — bounds and failures", () => {
     h.setBusy(true);
     await h.search.start("EE-030");
     expect(h.emitted).toEqual([
-      expect.objectContaining({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030" }),
+      expect.objectContaining({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030", reason: "busy" }),
     ]);
     expect(h.waitForTemplate).not.toHaveBeenCalled();
     expect(h.exactFilter).toEqual([]);
+  });
+
+  it("refuses to clear the exact filter while a Run owns the page", async () => {
+    const h = makeHarness({ probeExact: vi.fn(async () => true) });
+    await h.search.start("EE-0300/09/26");
+    expect(h.currentExactFilter()).toBe("EE-0300/09/26");
+
+    h.setBusy(true);
+    await h.search.start("");
+
+    expect(h.currentExactFilter()).toBe("EE-0300/09/26");
+    expect(h.emitted.at(-1)).toMatchObject({
+      type: "REFERENCE_SEARCH_ERROR",
+      value: "",
+      reason: "busy",
+    });
   });
 
   it("refuses when a Run starts while the template wait is in flight", async () => {
@@ -222,7 +246,7 @@ describe("reference search — bounds and failures", () => {
     });
     await h.search.start("EE-030");
     expect(h.emitted).toEqual([
-      expect.objectContaining({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030" }),
+      expect.objectContaining({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030", reason: "busy" }),
     ]);
     expect(probeExact).not.toHaveBeenCalled();
     expect(h.exactFilter).toEqual([]);
@@ -232,7 +256,7 @@ describe("reference search — bounds and failures", () => {
     const h = makeHarness({ waitForTemplate: vi.fn(async () => null) });
     await h.search.start("EE-030");
     expect(h.emitted).toEqual([
-      expect.objectContaining({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030" }),
+      expect.objectContaining({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030", reason: "no-template" }),
     ]);
     expect(h.fetchScopeRows).not.toHaveBeenCalled();
   });
@@ -245,7 +269,7 @@ describe("reference search — bounds and failures", () => {
     });
     await h.search.start("EE-030");
     const error = h.emitted.find((m) => m.type === "REFERENCE_SEARCH_ERROR");
-    expect(error).toMatchObject({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030" });
+    expect(error).toMatchObject({ type: "REFERENCE_SEARCH_ERROR", value: "EE-030", reason: "failed" });
     expect(h.search.cache()).toBeNull();
     expect(h.exactFilter.at(-1)).toBeNull();
   });
@@ -354,6 +378,57 @@ describe("reference search — superseding", () => {
     const readys = h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY");
     expect(readys).toHaveLength(1);
     expect(readys[0]).toMatchObject({ value: "EE-0200/09/26", mode: "equals" });
+  });
+
+  it("a superseded probe does not clear a filter a Run adopted", async () => {
+    let releaseProbe!: (hit: boolean) => void;
+    const probeExact = vi.fn(
+      async () =>
+        new Promise<boolean>((resolve) => {
+          releaseProbe = resolve;
+        }),
+    );
+    const h = makeHarness({ probeExact });
+
+    const first = h.search.start("EE-0100/09/26");
+    await vi.waitFor(() => expect(probeExact).toHaveBeenCalledTimes(1));
+
+    // A Run starts from the filtered grid: it cancels the search and
+    // adopts the filter as the scope it scrapes.
+    h.search.cancel();
+    h.claimExactFilter();
+
+    releaseProbe(true);
+    await first;
+
+    expect(h.currentExactFilter()).toBe("EE-0100/09/26");
+    expect(h.emitted).toEqual([]);
+  });
+
+  it("aborts the in-flight probe when a newer search supersedes it", async () => {
+    let firstSignal: AbortSignal | undefined;
+    const probeExact = vi.fn<ReferenceSearchDeps["probeExact"]>(
+      async (_template, _value, signal) => {
+        if (!firstSignal) {
+          firstSignal = signal;
+          return new Promise<boolean>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
+        }
+        return true;
+      },
+    );
+    const h = makeHarness({ probeExact });
+
+    const first = h.search.start("EE-0100/09/26");
+    await vi.waitFor(() => expect(probeExact).toHaveBeenCalledTimes(1));
+
+    await h.search.start("EE-0200/09/26");
+    await first;
+
+    expect(firstSignal?.aborted).toBe(true);
+    expect(h.currentExactFilter()).toBe("EE-0200/09/26");
+    expect(h.emitted.filter((m) => m.type === "REFERENCE_SEARCH_READY")).toHaveLength(1);
   });
 
   it("cancel() during a scan drops its result silently", async () => {

@@ -812,6 +812,20 @@ describe("triggerSearch", () => {
     expect(cariClick).toHaveBeenCalledOnce();
   });
 
+  it("skips the click when the guard says the page can no longer take it", () => {
+    const click = vi.fn();
+    vi.stubGlobal("document", {
+      querySelectorAll: () => [makeButton({ textContent: "Cari", click })],
+    });
+    const { scheduled, schedule } = captureSchedule();
+
+    triggerSearch(schedule, () => false);
+
+    expect(scheduled).toHaveLength(1);
+    scheduled[0]();
+    expect(click).not.toHaveBeenCalled();
+  });
+
   it("schedules nothing when no search button exists", () => {
     vi.stubGlobal("document", { querySelectorAll: () => [] });
     const { scheduled, schedule } = captureSchedule();

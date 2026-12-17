@@ -145,7 +145,10 @@ export type ScrapeMessage = (
    * asked to show it (ADR-0046): `equals` means the server filter
    * already in place displays it, `client` means the rewrite serves
    * `count` scanned matches. `count` is null for `equals`, whose
-   * server-side total the probe page cannot know.
+   * server-side total the probe page cannot know. `truncation` names
+   * why an incomplete scan is short: the scan cap (`cap`) or the
+   * server's own total saying more rows exist than were pulled
+   * (`server`); null when the scan covered the scope.
    */
   | {
       type: "REFERENCE_SEARCH_READY";
@@ -153,14 +156,29 @@ export type ScrapeMessage = (
       mode: "equals" | "client";
       count: number | null;
       scanned: number;
-      truncated: boolean;
+      truncation: ReferenceSearchTruncation;
     }
-  /** A reference search could not run at all; `message` is the panel sentence. */
-  | { type: "REFERENCE_SEARCH_ERROR"; value: string; message: string }
+  /**
+   * A reference search could not run at all; `message` is the panel
+   * sentence. `reason: "busy"` is the refusal while a Run owns the
+   * page — the one error the content script still shows while that
+   * Run is active, because it answers a request the user just made;
+   * the other two kinds belong to a search the Run already cancelled
+   * and are dropped while it runs.
+   */
+  | {
+      type: "REFERENCE_SEARCH_ERROR";
+      value: string;
+      message: string;
+      reason: "busy" | "no-template" | "failed";
+    }
 ) & {
   /** Correlation only; not authentication. Native downloads/readiness are unscoped. */
   runId?: number;
 };
+
+/** How a client-side reference scan came up short, or null when it covered the scope. */
+export type ReferenceSearchTruncation = "cap" | "server" | null;
 
 /** Messages the isolated world sends INTO the scraper (direction FROM_CONTENT). */
 export type FromContentMessage = (

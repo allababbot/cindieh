@@ -53,6 +53,11 @@ interface FakeXhrLike {
   responseText: string;
   listenerTypes(): string[];
   fire(type: string): void;
+  abort(): void;
+  /** The probe request's completion hook, set by makeXhrRequestPage. */
+  onload?: (() => void) | null;
+  /** True once the probe's AbortController cancelled this request. */
+  aborted: boolean;
   __downloadArmed?: boolean;
   __downloadBody?: string;
   /** Recorded by the P4 patch, then copied into the captured request. */
@@ -112,6 +117,8 @@ function makeFakeXhrClass() {
     readyState = 4;
     status = 200;
     responseText = "";
+    aborted = false;
+    onabort: (() => void) | null = null;
     private listeners = new Map<string, FakeListener[]>();
 
     constructor() {
@@ -130,6 +137,13 @@ function makeFakeXhrClass() {
     /** Fire an event like the browser would: listener called with the XHR as `this`. */
     fire(type: string): void {
       for (const fn of [...(this.listeners.get(type) ?? [])]) fn.call(this);
+    }
+
+    /** The probe's AbortController cancels the request through this. */
+    abort(): void {
+      this.aborted = true;
+      this.onabort?.();
+      this.fire("abort");
     }
 
     open(...args: unknown[]): void {
@@ -434,7 +448,7 @@ describe("scraper boot — wiring through the real prototypes", () => {
       mode: "client",
       count: 2,
       scanned: 3,
-      truncated: false,
+      truncation: null,
       direction: "FROM_PAGE",
       token: TOKEN,
     });
@@ -595,6 +609,9 @@ describe("scraper boot — wiring through the real prototypes", () => {
     // Search B supersedes A while A's probe is still in flight, and hits.
     env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-0200/09/26" });
     await until(() => env.instances.length > instancesBefore + 1);
+    // Superseding aborts A's probe, so it does not hold a request open
+    // until the timeout.
+    expect((probeA as unknown as FakeXhrLike).aborted).toBe(true);
     respondTo(env.instances.at(-1), [{ Reference: "EE-0200/09/26" }]);
     await until(() =>
       env.messages.some(
@@ -602,7 +619,8 @@ describe("scraper boot — wiring through the real prototypes", () => {
       ),
     );
 
-    // A's probe finally answers. Its retreat must not delete B's filter.
+    // A's probe finally answers (a late native response after the abort).
+    // Its retreat must not delete B's filter.
     respondTo(probeA, [{ Reference: "EE-0100/09/26" }]);
     await vi.advanceTimersByTimeAsync(200);
 
@@ -612,6 +630,58 @@ describe("scraper boot — wiring through the real prototypes", () => {
     expect(sentFilters()).toContainEqual(
       expect.objectContaining({ PropertyName: "Reference", Value: "EE-0200/09/26", MatchMode: "equals" }),
     );
+  });
+
+  it("a Run started from the filtered grid keeps the exact filter a superseded probe set (ADR-0046)", async () => {
+    const env = await bootScraper();
+
+    const masaBody = {
+      Filters: [{ PropertyName: "TaxInvoicePeriod", Value: "TD.00712", MatchMode: "equals" }],
+      First: 0,
+      Rows: 10,
+    };
+    const template = new env.FakeXhr();
+    env.callOpen(template, GRID_URL);
+    env.callSend(template, JSON.stringify(masaBody));
+    template.responseText = JSON.stringify({ Payload: { Data: [ROW] } });
+    template.fire("load");
+
+    const until = async (pred: () => boolean): Promise<void> => {
+      for (let i = 0; i < 60; i++) {
+        if (pred()) return;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      throw new Error("condition not met");
+    };
+
+    const instancesBefore = env.instances.length;
+    env.dispatchFromContent({ type: "START_REFERENCE_SEARCH", value: "EE-0100/09/26" });
+    await until(() => env.instances.length > instancesBefore);
+    const probe = env.instances.at(-1) as unknown as FakeXhrLike;
+    expect(probe.aborted).toBe(false);
+
+    // A Run starts from the grid the probe filtered: it cancels the
+    // search and ADOPTS the filter as the scope it scrapes.
+    env.dispatchFromContent({ type: "START_PDF_DOWNLOAD", runId: 77, data: [] });
+    await until(() => probe.aborted);
+    await vi.advanceTimersByTimeAsync(200);
+
+    // A late native answer must not retreat from the adopted filter.
+    probe.responseText = JSON.stringify({ Payload: { Data: [{ Reference: "EE-0100/09/26" }] } });
+    probe.onload?.();
+    probe.fire("load");
+    await vi.advanceTimersByTimeAsync(200);
+
+    const display = new env.FakeXhr();
+    env.callOpen(display, GRID_URL);
+    env.callSend(display, JSON.stringify(masaBody));
+    const body = JSON.parse(String(env.sendCalls.at(-1)?.body)) as {
+      Filters?: Record<string, unknown>[];
+    };
+    expect(body.Filters ?? []).toContainEqual(
+      expect.objectContaining({ PropertyName: "Reference", Value: "EE-0100/09/26", MatchMode: "equals" }),
+    );
+    expect(env.messages.filter((m) => m.type === "REFERENCE_SEARCH_ERROR")).toHaveLength(0);
   });
 
   it("cancels a search still waiting for a template silently, without probing (ADR-0046)", async () => {
