@@ -6,19 +6,18 @@
 // ui-filters and main-actions tests.
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
-// button-state refs and page-context predicate are mocked so the panel
-// transitions can assert against controllable button elements.
-vi.mock("../content/button-state", () => ({
-  getExportBtnEl: vi.fn(() => null),
-  getExportDropdownBtnEl: vi.fn(() => null),
-  getScrapeBtnEl: vi.fn(() => null),
+// The toolbar module and the page-context predicate are mocked so the
+// panel transitions can assert against the toolbar's running-state seam
+// (setToolbarRunning) and the withholding status phrasing. The toolbar's
+// own painting is covered in ui-toolbar.unit.test.ts.
+vi.mock("../content/ui", () => ({
+  setToolbarRunning: vi.fn(),
 }));
 vi.mock("../content/page-context", () => ({
   isWithholdingPage: vi.fn(() => false),
 }));
 
 import {
-  getExportButtonLabel,
   getIdlePanelStatus,
   getToggledPanelVisibility,
   injectBadge,
@@ -30,7 +29,7 @@ import {
   updatePanelStatus,
   destroyBadge,
 } from "../content/ui-badge";
-import { getExportBtnEl, getExportDropdownBtnEl, getScrapeBtnEl } from "../content/button-state";
+import { setToolbarRunning } from "../content/ui";
 import { isWithholdingPage } from "../content/page-context";
 import { stubFakeDom, type FakeDoc, type FakeEl } from "./__mocks__/fake-dom";
 
@@ -45,17 +44,6 @@ describe("floating badge panel", () => {
   it("uses an informative status when opened while idle", () => {
     expect(getIdlePanelStatus()).toBe("Siap. Mulai ekspor dari toolbar.");
   });
-
-  it("uses consistent export button labels across normal and running states", () => {
-    expect(getExportButtonLabel("xlsx", false)).toBe("Ekspor XLSX");
-    expect(getExportButtonLabel("csv", false)).toBe("Ekspor CSV");
-    expect(getExportButtonLabel("pdf", false)).toBe("Unduh PDF");
-    expect(getExportButtonLabel("dropdown", false)).toBe("Ekspor");
-    expect(getExportButtonLabel("xlsx", true)).toBe("Berhenti");
-    expect(getExportButtonLabel("csv", true)).toBe("Berhenti");
-    expect(getExportButtonLabel("pdf", true)).toBe("Berhenti");
-    expect(getExportButtonLabel("dropdown", true)).toBe("Berhenti");
-  });
 });
 
 // ── Panel state transitions (DOM) ─────────────────────────────
@@ -66,30 +54,10 @@ describe("panel state transitions", () => {
   let doc: FakeDoc;
   let badge: FakeEl;
 
-  /** A fake toolbar button carrying the icon + label spans ui-badge mutates. */
-  function makeButton(): FakeEl {
-    const btn = doc.createElement("button");
-    const icon = doc.createElement("span");
-    icon.className = "p-button-icon p-button-icon-left pi pi-download mr-1";
-    const label = doc.createElement("span");
-    label.className = "p-button-label";
-    label.textContent = "Ekspor";
-    btn.appendChild(icon);
-    btn.appendChild(label);
-    return btn;
-  }
-
-  /** Cast a FakeEl to the HTMLButtonElement type the button-state mocks expect. */
-  function asBtn(el: FakeEl): HTMLButtonElement {
-    return el as unknown as HTMLButtonElement;
-  }
-
   beforeEach(() => {
     doc = stubFakeDom().doc;
     vi.mocked(isWithholdingPage).mockReturnValue(false);
-    vi.mocked(getExportBtnEl).mockReturnValue(null);
-    vi.mocked(getExportDropdownBtnEl).mockReturnValue(null);
-    vi.mocked(getScrapeBtnEl).mockReturnValue(null);
+    vi.mocked(setToolbarRunning).mockClear();
     injectBadge();
     badge = doc.getElementById("ch-floating-info-container")!;
   });
@@ -123,13 +91,9 @@ describe("panel state transitions", () => {
     expect(badge.classList.contains("ch-panel-open")).toBe(true);
   });
 
-  it("updatePanelProgress updates stats, opens the panel, and marks buttons as running", () => {
+  it("updatePanelProgress updates stats, opens the panel, and marks the toolbar running", () => {
     updatePanelIdle(); // independent of any prior test's running state
-
-    const dropdownBtn = makeButton();
-    const scrapeBtn = makeButton();
-    vi.mocked(getExportDropdownBtnEl).mockReturnValue(asBtn(dropdownBtn));
-    vi.mocked(getScrapeBtnEl).mockReturnValue(asBtn(scrapeBtn));
+    vi.mocked(setToolbarRunning).mockClear();
 
     updatePanelProgress(1234, 5, "2.3s", "Page 5: 500 baris, 500 baru");
 
@@ -140,38 +104,19 @@ describe("panel state transitions", () => {
     expect(doc.getElementById("ch-f-status")!.textContent).toBe("Page 5: 500 baris, 500 baru");
     expect(doc.getElementById("ch-f-progress-bar")!.style.width).toBe("50%"); // min(95, 5 * 10)
 
-    expect(dropdownBtn.querySelector(".p-button-label")!.textContent).toBe("Berhenti");
-    expect(dropdownBtn.classList.contains("ch-btn-danger")).toBe(true);
-    expect(scrapeBtn.title).toBe("Menghentikan scrape...");
+    // Which buttons carry the stop state is the toolbar module's call
+    // (ui-toolbar.unit.test.ts); the badge only reports the run.
+    expect(setToolbarRunning).toHaveBeenCalledWith(true);
   });
 
-  it("updatePanelProgress uses the single PDF button on withholding pages", () => {
-    updatePanelIdle();
-    vi.mocked(isWithholdingPage).mockReturnValue(true);
-    const pdfBtn = makeButton();
-    vi.mocked(getExportBtnEl).mockReturnValue(asBtn(pdfBtn));
-
-    updatePanelProgress(10, 1, "0.5s", "Mengunduh PDF 1/10");
-
-    expect(pdfBtn.querySelector(".p-button-label")!.textContent).toBe("Berhenti");
-    expect(pdfBtn.classList.contains("ch-btn-danger")).toBe(true);
-    expect(doc.getElementById("ch-f-status")!.textContent).toBe("Mengunduh PDF 1/10");
-  });
-
-  it("updatePanelComplete shows a success status, restores buttons, and fills the bar", () => {
-    const dropdownBtn = makeButton();
-    const scrapeBtn = makeButton();
-    vi.mocked(getExportDropdownBtnEl).mockReturnValue(asBtn(dropdownBtn));
-    vi.mocked(getScrapeBtnEl).mockReturnValue(asBtn(scrapeBtn));
-
+  it("updatePanelComplete shows a success status, restores the toolbar, and fills the bar", () => {
     updatePanelProgress(100, 3, "1.0s", "Page 3"); // enter running state
+    vi.mocked(setToolbarRunning).mockClear();
     updatePanelComplete(100, 3, "1.2s");
 
     expect(doc.getElementById("ch-f-status")!.textContent).toBe("100 Data Berhasil");
     expect(doc.getElementById("ch-f-progress-bar")!.style.width).toBe("100%");
-    expect(dropdownBtn.querySelector(".p-button-label")!.textContent).toBe("Ekspor");
-    expect(dropdownBtn.classList.contains("ch-btn-danger")).toBe(false);
-    expect(scrapeBtn.title).toBe("Scrape data dari sistem");
+    expect(setToolbarRunning).toHaveBeenCalledWith(false);
   });
 
   it("updatePanelComplete reports failures when some PDFs failed", () => {
@@ -230,22 +175,15 @@ describe("panel state transitions", () => {
     expect(doc.getElementById("ch-f-status")!.textContent).toBe("7 Data Berhasil");
   });
 
-  it("updatePanelError surfaces the message, keeps the panel open, and restores buttons", () => {
-    const dropdownBtn = makeButton();
-    vi.mocked(getExportDropdownBtnEl).mockReturnValue(asBtn(dropdownBtn));
-
+  it("updatePanelError surfaces the message, keeps the panel open, and restores the toolbar", () => {
     updatePanelError("3 error berturut-turut: Timeout di ...");
 
     expect(doc.getElementById("ch-f-status")!.textContent).toBe("3 error berturut-turut: Timeout di ...");
     expect(badge.classList.contains("ch-panel-open")).toBe(true);
-    expect(dropdownBtn.querySelector(".p-button-label")!.textContent).toBe("Ekspor");
-    expect(dropdownBtn.classList.contains("ch-btn-danger")).toBe(false);
+    expect(setToolbarRunning).toHaveBeenCalledWith(false);
   });
 
   it("updatePanelStatus explains a wait without claiming a scrape is running", () => {
-    const dropdownBtn = makeButton();
-    vi.mocked(getExportDropdownBtnEl).mockReturnValue(asBtn(dropdownBtn));
-
     updatePanelStatus(
       'Referensi "EE-0300" tidak ditemukan.',
     );
@@ -255,8 +193,7 @@ describe("panel state transitions", () => {
     // Progress numbers and running markers are untouched: this is not a scrape.
     expect(doc.getElementById("ch-f-total")!.textContent).toBe("0");
     expect(doc.getElementById("ch-f-pages")!.textContent).toBe("0");
-    expect(dropdownBtn.querySelector(".p-button-label")!.textContent).toBe("Ekspor");
-    expect(dropdownBtn.classList.contains("ch-btn-danger")).toBe(false);
+    expect(setToolbarRunning).not.toHaveBeenCalled();
   });
 
   it("updatePanelIdle closes the panel and resets all values", () => {

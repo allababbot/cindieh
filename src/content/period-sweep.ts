@@ -44,7 +44,7 @@ import {
   type DelayPreset,
 } from "../shared/extension-preferences";
 import { debugError, debugLog, debugWarn } from "./debug";
-import { capturedYear } from "./scrape-batch";
+import { readCapturedGridRequest, type GridRequestReading } from "./scrape-batch";
 import { periodMonthName } from "./tax-date";
 import { emptyPeriods, sweepOf, type PeriodCount, type Sweep } from "./sweep";
 import { sendScrapeComplete } from "./scrape-result-transfer";
@@ -80,6 +80,13 @@ export interface PeriodFetchResult {
 export interface PeriodSweepInput {
   /** The request the portal made, for the filename hint and the source. */
   captured: CapturedRequest;
+  /**
+   * The caller's one reading of that request (scrape-batch.ts). Optional
+   * so a caller that never read the request can let the sweep read it
+   * once itself for the stop report's filename hint; production passes
+   * the reading it already made for its scope verdict and plan.
+   */
+  reading?: GridRequestReading;
   /** The period codes to fetch, in order. Never synthesized — see scrape-batch. */
   periods: readonly string[];
   /** The Run's one accumulator: the sweep never starts a second dedupe set. */
@@ -124,12 +131,14 @@ function pacingOf(ctx: OrchestrationContext): DelayPreset {
  */
 export async function runPeriodSweep({
   captured,
+  reading,
   periods,
   rows,
   ctx,
   startedAt,
   fetchPeriod,
 }: PeriodSweepInput): Promise<PeriodSweepResult> {
+  const gridReading = reading ?? readCapturedGridRequest(captured.rawBody, captured.source);
   // The plan is the codes this sweep was ASKED for, carried with the counts:
   // a sweep that was stopped after two masa still says it covers twelve, which
   // is what names the gap.
@@ -158,7 +167,7 @@ export async function runPeriodSweep({
       elapsed: elapsed(),
       // The sweep cannot start without a year filter (batchScope), so the
       // year IS the name — the isolated world marks it as partial at export.
-      filenameHint: capturedYear(captured.rawBody, captured.source) || undefined,
+      filenameHint: gridReading.year || undefined,
       source: captured.source,
       cancelled: true,
       truncated,

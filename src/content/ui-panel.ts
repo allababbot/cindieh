@@ -240,28 +240,9 @@ export function closePanel(): void {
 }
 
 // ── Hand a reference back to the portal grid ──────────
-
-/**
- * Search for a reference in Coretax itself: fill the injected Referensi filter —
- * toolbar first, grid second — and announce it so main.ts's listener runs the
- * search. The panel closes first, because the grid it would filter is behind it.
- */
-export function searchReference(reference: string): void {
-  closePanel();
-
-  const input =
-    (document.getElementById("ch-toolbar-filter-reference") as HTMLInputElement) ||
-    (document.getElementById("ch-grid-filter-reference") as HTMLInputElement);
-
-  if (input) {
-    input.value = reference;
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  }
-
-  document.dispatchEvent(
-    new CustomEvent("ch:search-reference", { detail: { reference } }),
-  );
-}
+// That hand-back (close, fill the Referensi filter, start the search)
+// is the isolated search module's now (reference-search-ui.ts): the
+// shell only closes the panel, and the tabs ask that module to search.
 
 // ── What a tab says when its request is retired ───────
 

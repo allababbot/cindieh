@@ -82,7 +82,6 @@ import {
   setPreferences,
 } from "./preferences";
 import { mirrorPacingToPageWorld } from "./page-pacing";
-import { normalizeReferenceSearchValue } from "./reference-search";
 import { publishCompletion, SHOW_PANEL_REQUEST_KEY } from "./completion-notice";
 import {
   createActionDeps,
@@ -90,9 +89,9 @@ import {
   startBatchExport,
   startScrape,
   stopRun,
-  triggerSearch,
   scrapeIntentForFormat,
 } from "./main-actions";
+import { referenceSearchUi } from "./reference-search-ui";
 
 const DEBOUNCE_DELAY_MS = 300;
 
@@ -444,94 +443,40 @@ const pageMessageDispatcher = createMessageDispatcher({
 
     // Search reports carry no runId (bridge accepts them unscoped), and
     // a Run starting cancels the scan in the MAIN world — but a report
-    // already posted cannot be recalled. While a Run owns the page a
-    // stale progress or ready report must neither click Cari nor
-    // overwrite its status line, so both handlers drop it; an error is
-    // dropped too except the `busy` refusal, which answers a search the
-    // user just asked for and is the one sentence still shown
+    // already posted cannot be recalled. The isolated search module
+    // (reference-search-ui.ts) owns the one busy-suppression rule for
+    // all three reports and the ready wording; these handlers are only
+    // the thin adapter that forwards each report to it
     // (ADR-0046 lifecycle).
     REFERENCE_SEARCH_PROGRESS: (msg) => {
-      if (runLifecycle.isRunning()) return;
-      updatePanelStatus(
-        `Mencari Referensi "${msg.value}"... ${msg.scanned} baris diperiksa.`,
-      );
+      referenceSearchUi.handleProgress({
+        value: String(msg.value ?? ""),
+        scanned: Number(msg.scanned ?? 0),
+      });
     },
 
     REFERENCE_SEARCH_READY: (msg) => {
-      if (runLifecycle.isRunning()) return;
-      // The search has its answer: ask the portal grid to show it. In
-      // `equals` mode the server filter the MAIN world left in place
-      // does the showing; in `client` mode the scanned matches are
-      // served into that same request (ADR-0046). A zero count is a
-      // miss the grid shows as an empty result, not a stale page —
-      // unless the scan came up short, where zero matches in the rows
-      // pulled prove nothing about the rows never reached. The wording
-      // names the bound that fired: the scan cap (narrowing the masa is
-      // the remedy) or a server-side short fetch (narrowing would not
-      // change it).
-      const clickWhenIdle = (): boolean => !runLifecycle.isRunning();
-      triggerSearch(undefined, clickWhenIdle);
-      if (msg.mode === "client" && msg.truncation === "cap") {
-        updatePanelStatus(
-          msg.count === 0
-            ? `Referensi "${msg.value}" tidak ditemukan dalam ${msg.scanned} baris yang diperiksa, tetapi pencarian berhenti di batas pencarian — hasil mungkin belum lengkap. Persempit dengan memilih masa pajak.`
-            : `Referensi "${msg.value}": ${msg.count} baris ditemukan, tetapi pencarian berhenti setelah ${msg.scanned} baris diperiksa (batas pencarian). Hasil mungkin belum lengkap — persempit dengan memilih masa pajak.`,
-        );
-      } else if (msg.mode === "client" && msg.truncation === "server") {
-        updatePanelStatus(
-          msg.count === 0
-            ? `Referensi "${msg.value}" tidak ditemukan dalam ${msg.scanned} baris yang diperiksa, tetapi portal mengirim lebih sedikit baris dari totalnya — hasil mungkin belum lengkap.`
-            : `Referensi "${msg.value}": ${msg.count} baris ditemukan dari ${msg.scanned} baris yang diperiksa, tetapi portal mengirim lebih sedikit baris dari totalnya. Hasil mungkin belum lengkap.`,
-        );
-      } else if (msg.count === 0) {
-        updatePanelStatus(`Referensi "${msg.value}" tidak ditemukan.`);
-      } else if (msg.mode === "client") {
-        updatePanelStatus(`Referensi "${msg.value}": ${msg.count} baris ditemukan.`);
-      } else {
-        updatePanelStatus(`Referensi "${msg.value}" ditemukan.`);
-      }
+      referenceSearchUi.handleReady({
+        value: String(msg.value ?? ""),
+        mode: msg.mode === "client" ? "client" : "equals",
+        count: typeof msg.count === "number" ? msg.count : null,
+        scanned: Number(msg.scanned ?? 0),
+        truncation:
+          msg.truncation === "cap" || msg.truncation === "server" ? msg.truncation : null,
+      });
     },
 
     REFERENCE_SEARCH_ERROR: (msg) => {
-      // A refusal (`busy`) answers a search asked FOR while a Run owns
-      // the page, so it must still be shown; any other error belongs to
-      // a search the Run already cancelled and would overwrite its
-      // status line (ADR-0046).
-      if (runLifecycle.isRunning() && msg.reason !== "busy") return;
-      updatePanelStatus(String(msg.message));
+      referenceSearchUi.handleError({
+        message: String(msg.message ?? ""),
+        reason: typeof msg.reason === "string" ? msg.reason : undefined,
+      });
     },
   }, isAcceptedPageMessage),
 });
 window.addEventListener("message", (event) => pageMessageDispatcher.handle(event));
 
 // ── Grid Filter Event ───────────────────────────────
-
-/**
- * Run a reference search.
- *
- * The search itself lives in the MAIN world (ADR-0046): the server no
- * longer answers a prefix match on Referensi, so it probes with an
- * exact match and otherwise scans the shown scope on the client.
- * This world only starts it, reports what it says in the panel, and —
- * once it is ready — clicks the portal's search button so the grid
- * shows the answer. Clearing the box is the one case that goes
- * straight to the click: the MAIN world has dropped its filter and
- * cache, and the portal reloads unfiltered.
- */
-function searchReference(value: string): void {
-  const normalized = normalizeReferenceSearchValue(value);
-  postToScraper({ type: "START_REFERENCE_SEARCH", value: normalized });
-
-  // Clearing is the one case that goes straight to the click: the MAIN
-  // world has dropped its filter and cache, and the portal reloads
-  // unfiltered. Never into a Run — the Run owns the filter a clear
-  // would delete and the grid request its next page is waiting on.
-  // The guard runs again at click time, because a Run can start during
-  // the click delay (ADR-0046).
-  if (normalized === "") {
-    triggerSearch(undefined, () => !runLifecycle.isRunning());
-  }
-}
 
 document.addEventListener("keyup", (e: KeyboardEvent) => {
   const target = e.target as HTMLInputElement;
@@ -542,8 +487,9 @@ document.addEventListener("keyup", (e: KeyboardEvent) => {
     if (e.key === "Enter") {
       debugLog("Reference filter triggered via Enter");
       // An empty value clears the server filter, and the search still runs so
-      // clearing the input restores all data.
-      searchReference(target.value);
+      // clearing the input restores all data. The isolated search module
+      // owns the normalise/start/clear-click rule (busy check first).
+      referenceSearchUi.start(target.value);
     }
   }
 
@@ -688,14 +634,17 @@ function offerResumableSweep(): void {
   );
 }
 
-// Search a reference in Coretax (from the comparer table)
+// Search a reference in Coretax (from the comparer table). The tabs no
+// longer dispatch this event — they hand back through
+// reference-search-ui directly — but the listener stays as the thin
+// adapter for anything else that announces a reference this way.
 document.addEventListener("ch:search-reference", (e: Event) => {
   const detail = (e as CustomEvent).detail as { reference?: string } | undefined;
   const reference = detail?.reference;
   if (!reference) return;
 
   debugLog("Searching reference:", reference);
-  searchReference(reference);
+  referenceSearchUi.start(reference);
 });
 
 // ── Init & Navigation ───────────────────────────────

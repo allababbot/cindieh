@@ -105,7 +105,7 @@ function makeDeps(options: DepsOptions = {}) {
   const rowMap = new Map<string, Record<string, unknown>>([["stale", { Old: true }]]);
   const beginProcessing = vi.fn();
   const wireListener = vi.fn();
-  const getFilterState = vi.fn(() => options.filterState ?? {});
+  const getFilterSnapshot = vi.fn(() => options.filterState ?? {});
   const getPageSource = vi.fn(() => options.pageSource ?? null);
   const inferSource = vi.fn(() => options.inferred ?? null);
 
@@ -113,7 +113,7 @@ function makeDeps(options: DepsOptions = {}) {
     xhrPrototype: proto,
     session: { beginProcessing },
     wireNativeDownloadListener: wireListener,
-    getFilterState,
+    getFilterSnapshot,
     getPageSource,
     inferSource,
     invoiceRowMap: rowMap,
@@ -136,7 +136,7 @@ function makeDeps(options: DepsOptions = {}) {
     rowMap,
     beginProcessing,
     wireListener,
-    getFilterState,
+    getFilterSnapshot,
     getPageSource,
     inferSource,
   };
@@ -358,7 +358,7 @@ describe("send() — native download", () => {
 
     ctx.proto.send.call(xhr, "{}");
 
-    expect(ctx.getFilterState).not.toHaveBeenCalled();
+    expect(ctx.getFilterSnapshot).not.toHaveBeenCalled();
     expect(ctx.getPageSource).not.toHaveBeenCalled();
     expect(listenerTypes()).toEqual([]);
   });
@@ -436,7 +436,7 @@ describe("send() — filter injection", () => {
     ctx.proto.send.call(xhr, body);
 
     expect(ctx.sendCalls[0].args[0]).toBe(body);
-    expect(ctx.getFilterState).not.toHaveBeenCalled();
+    expect(ctx.getFilterSnapshot).not.toHaveBeenCalled();
   });
 
   it("reports an injection failure and forwards the original body", () => {
@@ -583,7 +583,7 @@ describe("install / restore lifecycle", () => {
       xhrPrototype: proto,
       session: { beginProcessing: vi.fn() },
       wireNativeDownloadListener: vi.fn(),
-      getFilterState: () => ({}),
+      getFilterSnapshot: () => ({}),
       getPageSource: () => null,
       inferSource: () => null,
       invoiceRowMap: new Map(),
@@ -619,7 +619,7 @@ describe("install / restore lifecycle", () => {
       xhrPrototype: proto,
       session: { beginProcessing: vi.fn() },
       wireNativeDownloadListener: vi.fn(),
-      getFilterState: () => ({}),
+      getFilterSnapshot: () => ({}),
       getPageSource: () => null,
       inferSource: () => null,
       invoiceRowMap: new Map(),

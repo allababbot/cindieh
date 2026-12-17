@@ -18,12 +18,11 @@
 // and the overlay it lives in comes from ui-panel.ts.
 // ============================================================
 
-import { downloadXLSXFile, downloadCSVFile, resultNumberFormats } from "./exporter";
+import { exportResultSheet } from "./result-export";
 import {
   buildCheckerExportRows,
   CHECKER_EXPORT_BASENAME,
   RESULT_EXPORT_LABELS,
-  resultExportFilename,
   type ResultExportFormat,
 } from "./comparer-export";
 import {
@@ -48,7 +47,6 @@ import {
   buildResultRow,
   buildStatusFilterMenu,
   makeRowInteractive,
-  reportResultExportFailure,
   PAGE_SIZE,
   type StatusFilterMenu,
 } from "./result-grid-view";
@@ -57,8 +55,8 @@ import {
   openPanel,
   RETIRED_REQUEST_NOTICE,
   scrapeForPanel,
-  searchReference,
 } from "./ui-panel";
+import { searchReferenceFromPanel } from "./reference-search-ui";
 import { computePagination } from "./comparer-logic";
 import {
   applyCheckerDefaults,
@@ -466,25 +464,22 @@ export function createCheckerView(deps: CheckerViewDeps): CheckerView {
   function exportResults(format: ResultExportFormat): void {
     if (session.results.length === 0) return;
 
-    const rows = buildCheckerExportRows(
-      session.results,
-      session.benchmark,
-      deps.counterparty(),
-      deps.identity(),
-    );
-    const filename = resultExportFilename(CHECKER_EXPORT_BASENAME, format);
-    // CSV is hand-rolled and synchronous: no chunk load, so no failure to report.
-    if (format === "csv") {
-      downloadCSVFile(rows, filename);
-      return;
-    }
-    // The formats' positions come from the same schema the rows do, so a column
-    // added ahead of the amounts cannot shift them (exporter.resultNumberFormats).
-    void downloadXLSXFile(rows, filename, "Pengecekan", {
-      numberFormats: resultNumberFormats(
-        checkerSheetColumns(session.benchmark, deps.counterparty(), deps.identity()),
+    // The seam (result-export.ts) owns the filename, the schema-derived
+    // formats, the CSV/XLSX choice, the lazy chunk load and the failure
+    // sentence; this tab keeps only its guard, its rows and its basename.
+    void exportResultSheet({
+      rows: buildCheckerExportRows(
+        session.results,
+        session.benchmark,
+        deps.counterparty(),
+        deps.identity(),
       ),
-    }).catch((err: unknown) => reportResultExportFailure(err, status));
+      columns: checkerSheetColumns(session.benchmark, deps.counterparty(), deps.identity()),
+      basename: CHECKER_EXPORT_BASENAME,
+      format,
+      sheetName: "Pengecekan",
+      statusLine: status,
+    });
   }
 
   /**
@@ -530,7 +525,7 @@ export const checkerView: CheckerView = createCheckerView({
   run: runLifecycle,
   scrape: scrapeForPanel,
   openCheckTab: () => openPanel("check"),
-  searchReference,
+  searchReference: searchReferenceFromPanel,
   gridLabel: currentGridLabel,
   // Buyer on PPN Keluaran AND on Retur PPN Keluaran, whose rows carry the
   // buyer exactly as the invoice they return does — a fact of its own, not

@@ -18,7 +18,6 @@ import {
   panelGridFacts,
 } from "./page-context";
 
-import { getExportButtonLabel } from "./ui-badge";
 import {
   DEFAULT_EXPORT_FORMAT,
   EXPORT_FORMATS,
@@ -28,19 +27,106 @@ import {
 import { createInjectionLoop } from "./injection-readiness";
 import type { PageSurface } from "./page-surfaces";
 
-import {
-  setExportBtnEl,
-  setExportDropdownBtnEl,
-  setPdfBtnEl,
-  setScrapeBtnEl,
-  setPanelBtnEl,
-  resetAllButtonRefs,
-  getExportBtnEl,
-  getExportDropdownBtnEl,
-  getPdfBtnEl,
-  getScrapeBtnEl,
-  getPanelBtnEl,
-} from "./button-state";
+
+// ── Toolbar button references ────────────────────────
+// The module that PAINTS the toolbar buttons owns their element
+// references and their running-state painting (ADR-0033: one owner
+// per surface). They used to live in button-state.ts, a pass-through
+// refs module that existed only to break a ui.ts <-> ui-badge.ts
+// cycle; with the running-state painting moved here, ui-badge no
+// longer needs the references at all — it asks this module to paint
+// the running state through setToolbarRunning, and the cycle is gone
+// rather than routed around.
+let exportBtnEl: HTMLButtonElement | null = null; // withholding page: single "Download PDF" button
+let exportDropdownBtnEl: HTMLButtonElement | null = null; // non-withholding: export dropdown main button
+let pdfBtnEl: HTMLButtonElement | null = null; // efaktur: "Download PDF" button
+let scrapeBtnEl: HTMLButtonElement | null = null; // efaktur: "Scrape Data" icon button
+// efaktur: the Bandingkan / Pengecekan panel's toolbar entry. One button named
+// for the tab its page can serve (ADR-0025) — and named for the PANEL, not
+// for the Komparator, because on three of the four grids it opens Pengecekan
+// rather than a comparison (ADR-0028 took the same step for the facts behind
+// its label).
+let panelBtnEl: HTMLButtonElement | null = null;
+
+/**
+ * Which shape of toolbar was painted: the withholding page's single
+ * PDF button, or the standard dropdown (+ scrape button). The
+ * running state paints a different set on each — on a withholding
+ * page the dropdown keeps its "Ekspor" label while the PDF button
+ * carries the stop — so the shape is remembered here, by the module
+ * that built it, instead of being re-derived from the page by
+ * whoever reports progress.
+ */
+let toolbarKind: "withholding" | "standard" | null = null;
+
+/** Forget every button reference (and the painted shape) — the toolbar is gone. */
+function clearButtonRefs(): void {
+  exportBtnEl = null;
+  exportDropdownBtnEl = null;
+  pdfBtnEl = null;
+  scrapeBtnEl = null;
+  panelBtnEl = null;
+  toolbarKind = null;
+}
+
+// ── Button labels & running-state painting ───────────
+
+export type ExportButtonKind = "xlsx" | "csv" | "pdf" | "dropdown";
+
+/** The label a toolbar button carries, running or idle. */
+export function getExportButtonLabel(kind: ExportButtonKind, isRunning: boolean): string {
+  if (isRunning) return "Berhenti";
+  if (kind === "xlsx") return "Ekspor XLSX";
+  if (kind === "csv") return "Ekspor CSV";
+  if (kind === "dropdown") return "Ekspor";
+  return "Unduh PDF";
+}
+
+function getExportButtonIcon(kind: ExportButtonKind): string {
+  if (kind === "xlsx") return "pi pi-file-excel";
+  if (kind === "csv") return "pi pi-file";
+  return "pi pi-download";
+}
+
+function paintExportButton(btn: HTMLButtonElement | null, kind: ExportButtonKind, isRunning: boolean): void {
+  if (!btn) return;
+  const icon = btn.querySelector(".p-button-icon") as HTMLElement | null;
+  if (icon) icon.className = `p-button-icon p-button-icon-left ${getExportButtonIcon(kind)} mr-1`;
+
+  const label = btn.querySelector(".p-button-label") as HTMLElement | null;
+  if (label) label.textContent = getExportButtonLabel(kind, isRunning);
+
+  btn.classList.toggle("ch-btn-danger", isRunning);
+}
+
+function paintScrapeButton(isRunning: boolean): void {
+  const btn = scrapeBtnEl;
+  if (!btn) return;
+  const icon = btn.querySelector(".p-button-icon") as HTMLElement | null;
+  if (icon) {
+    icon.className = `p-button-icon p-button-icon-left ${isRunning ? "pi pi-spin pi-spinner" : "pi pi-refresh"} mr-1`;
+  }
+  btn.classList.toggle("ch-btn-danger", isRunning);
+  btn.title = isRunning ? "Menghentikan scrape..." : "Scrape data dari sistem";
+  // The button is icon-only, so its accessible name is the aria-label; it moves
+  // with the title because "stop" and "start" are different actions.
+  btn.setAttribute("aria-label", btn.title);
+}
+
+/**
+ * Paint the toolbar's running/idle state — the one call the badge
+ * makes when a run starts or ends. Which buttons carry the stop
+ * state is this module's own knowledge (see toolbarKind): the badge
+ * reports progress and no longer picks a button per grid kind.
+ */
+export function setToolbarRunning(isRunning: boolean): void {
+  if (toolbarKind === "withholding") {
+    paintExportButton(exportBtnEl, "pdf", isRunning);
+  } else if (toolbarKind === "standard") {
+    paintExportButton(exportDropdownBtnEl, "dropdown", isRunning);
+    paintScrapeButton(isRunning);
+  }
+}
 
 // ── Injection state ──────────────────────────────────
 
@@ -328,16 +414,10 @@ function findEfakturAnchor(): HTMLElement | null {
 function clearInjectedToolbar(): void {
   document.getElementById("ch-export-dropdown")?.remove();
   document.getElementById("ch-export-btn")?.remove();
-  const pdfBtn = getPdfBtnEl();
-  if (pdfBtn) {
-    pdfBtn.remove();
-    setPdfBtnEl(null);
-  }
-  const scrapeBtn = getScrapeBtnEl();
-  if (scrapeBtn) scrapeBtn.remove();
-  const panelBtn = getPanelBtnEl();
-  if (panelBtn) panelBtn.remove();
-  resetAllButtonRefs();
+  if (pdfBtnEl) pdfBtnEl.remove();
+  if (scrapeBtnEl) scrapeBtnEl.remove();
+  if (panelBtnEl) panelBtnEl.remove();
+  clearButtonRefs();
   dropdownNodes = null;
 }
 
@@ -419,12 +499,13 @@ function attemptExportButton(): boolean {
   isInjected = true;
 
   if (isWithholding) {
+    toolbarKind = "withholding";
     // Withholding slips: the XLSX/CSV dropdown first (Ekspor leads on every
     // page), then the bulk "Unduh PDF" button beside it.
     buildExportDropdown(containerNode, anchorEl, insertMode);
 
-    setExportBtnEl(document.createElement("button"));
-    const exportBtn = getExportBtnEl()!;
+    exportBtnEl = document.createElement("button");
+    const exportBtn = exportBtnEl!;
     exportBtn.id = "ch-export-btn";
     exportBtn.type = "button";
     exportBtn.className = "p-element btn ct-btn-group mr-1 p-button p-component ch-btn-highlight";
@@ -451,6 +532,7 @@ function attemptExportButton(): boolean {
       document.dispatchEvent(new CustomEvent("ch:scrape-toggle"));
     });
   } else {
+    toolbarKind = "standard";
     // Non-withholding pages: the shared XLSX/CSV dropdown, joined below by the
     // e-faktur controls.
     buildExportDropdown(containerNode, anchorEl, insertMode);
@@ -458,8 +540,8 @@ function attemptExportButton(): boolean {
     // Add PDF Download button for efaktur pages
     const isEfaktur = isOutputTax || isInputTax || isOutputReturn || isInputReturn;
     if (isEfaktur) {
-      setPdfBtnEl(document.createElement("button"));
-      const pdfBtn = getPdfBtnEl()!;
+      pdfBtnEl = document.createElement("button");
+      const pdfBtn = pdfBtnEl!;
       pdfBtn.id = "ch-export-pdf-btn";
       pdfBtn.type = "button";
       pdfBtn.className = "p-element btn ct-btn-group mr-1 p-button p-component ch-btn-highlight";
@@ -488,14 +570,14 @@ function attemptExportButton(): boolean {
       });
 
       // ── Add Scrape Data icon button ──────────────────
-      setScrapeBtnEl(document.createElement("button"));
-      const scrapeBtn = getScrapeBtnEl()!;
+      scrapeBtnEl = document.createElement("button");
+      const scrapeBtn = scrapeBtnEl!;
       scrapeBtn.id = "ch-scrape-btn";
       scrapeBtn.type = "button";
       scrapeBtn.className = "p-element btn ct-btn-group mr-1 p-button p-component ch-btn-highlight ch-icon-btn";
       scrapeBtn.title = "Scrape data dari sistem";
       // Icon-only control: `title` is not reliably announced, so the button
-      // needs a real accessible name (ui-badge.ts keeps the two in step while a
+      // needs a real accessible name (setToolbarRunning keeps the two in step while a
       // run is in flight).
       scrapeBtn.setAttribute("aria-label", "Scrape data dari sistem");
 
@@ -543,8 +625,8 @@ function attemptExportButton(): boolean {
       if (gridFacts) {
         const canCompare = gridFacts.comparerTab;
         const entryName = panelEntryLabelFor(gridFacts);
-        setPanelBtnEl(document.createElement("button"));
-        const panelBtn = getPanelBtnEl()!;
+        panelBtnEl = document.createElement("button");
+        const panelBtn = panelBtnEl!;
         panelBtn.id = "ch-panel-btn";
         panelBtn.type = "button";
         panelBtn.className = "p-element btn ct-btn-group mr-1 p-button p-component ch-btn-highlight ch-icon-btn";
@@ -606,8 +688,8 @@ function buildExportDropdown(
   exportDropdown.id = "ch-export-dropdown";
   exportDropdown.className = "ch-export-dropdown";
 
-  setExportDropdownBtnEl(document.createElement("button"));
-  const exportBtn = getExportDropdownBtnEl()!;
+  exportDropdownBtnEl = document.createElement("button");
+  const exportBtn = exportDropdownBtnEl!;
   exportBtn.id = "ch-export-dropdown-btn";
   exportBtn.type = "button";
   exportBtn.className = "p-element btn ct-btn-group mr-1 p-button p-component ch-btn-highlight";
@@ -773,17 +855,13 @@ export function removeExportButton(): void {
     document.removeEventListener("click", outsideClickHandler);
     outsideClickHandler = null;
   }
-  const exportBtn = getExportBtnEl();
   const exportDropdown = document.getElementById("ch-export-dropdown");
-  const pdfBtn = getPdfBtnEl();
-  const scrapeBtn = getScrapeBtnEl();
-  const panelBtn = getPanelBtnEl();
-  if (exportBtn) exportBtn.remove();
+  if (exportBtnEl) exportBtnEl.remove();
   if (exportDropdown) exportDropdown.remove();
-  if (pdfBtn) pdfBtn.remove();
-  if (scrapeBtn) scrapeBtn.remove();
-  if (panelBtn) panelBtn.remove();
-  resetAllButtonRefs();
+  if (pdfBtnEl) pdfBtnEl.remove();
+  if (scrapeBtnEl) scrapeBtnEl.remove();
+  if (panelBtnEl) panelBtnEl.remove();
+  clearButtonRefs();
   dropdownNodes = null;
 }
 

@@ -60,7 +60,7 @@
 // tools/README.md (the per-grid table).
 // ============================================================
 
-import type { ExportSource } from "./page-context";
+import { filenameHintFromGridBody, type ExportSource } from "./page-context";
 import {
   findFilter,
   filterName,
@@ -217,7 +217,7 @@ function yearSide(
  * → twelve requests that all come back empty). Fail SAFE: no prefix at all, so
  * the guard refuses instead of sweeping months that do not exist.
  */
-export function periodPrefix(periodValue: string): string | null {
+function periodPrefix(periodValue: string): string | null {
   const text = String(periodValue ?? "").trim();
   if (/[,;|\s]/.test(text)) return null;
   const match = text.match(/^(.*\d{3})(0[1-9]|1[0-2])$/);
@@ -225,7 +225,7 @@ export function periodPrefix(periodValue: string): string | null {
 }
 
 /** One period code from a prefix and a 1-based month. */
-export function periodCode(prefix: string, month: number): string {
+function periodCode(prefix: string, month: number): string {
   return `${prefix}${String(month).padStart(2, "0")}`;
 }
 
@@ -237,7 +237,7 @@ export function periodCode(prefix: string, month: number): string {
  * period code, because the alternative — guessing — returns twelve empty
  * periods and reads as "this taxpayer has no data".
  */
-export function planPeriods(periodValue: string, count = 12): string[] {
+function planPeriods(periodValue: string, count = 12): string[] {
   const prefix = periodPrefix(periodValue);
   if (!prefix) return [];
   const months = Math.max(0, Math.min(12, Math.trunc(count)));
@@ -282,65 +282,132 @@ export function resumePeriodCodes(requested: unknown): string[] | undefined {
  * report twelve periods' worth of one month's rows. An unmeasured grid gets the
  * same throw, because it has no period filter this module is allowed to trust.
  */
-export function overridesForPeriod(
-  capturedRawBody: string,
-  period: string,
-  first: number,
-  rows: number,
-  source: ExportSource | null | undefined,
-): Record<string, unknown> {
-  const body = parseGridBody(capturedRawBody);
-  const filters = filtersOf(body);
-  const measurement = measuredSweepFilters(source);
-  const index = measurement ? periodFilterIndex(filters, measurement) : -1;
-  if (!measurement || index < 0) {
-    throw new Error(
-      `Request tidak punya filter ${measurement?.period ?? "masa"} — batch masa tidak bisa dijalankan.`,
-    );
-  }
-  const next = filters.map((f, i) => (i === index ? { ...f, Value: period } : { ...f }));
-  // Written back under the key the body was read from: a body that spells it
-  // `filters` must not be answered with `Filters`, because the portal would
-  // then read a body whose period filter it never received.
-  return { [filtersKeyOf(body)]: next, First: first, Rows: rows };
-}
-
-/** The period the captured request is currently filtered to, or null. */
-export function capturedPeriod(
-  capturedRawBody: string,
-  source: ExportSource | null | undefined,
-): string | null {
-  const filters = filtersOf(parseGridBody(capturedRawBody));
-  const measurement = measuredSweepFilters(source);
-  if (!measurement) return null;
-  const index = periodFilterIndex(filters, measurement);
-  if (index < 0) return null;
-  return periodCodeOf(filters[index]);
+/**
+ * One reading of a captured Grid request: the body parsed ONCE, and every
+ * answer a sweep (or a filename) needs derived from that one parse.
+ *
+ * The primitives this replaces each re-parsed the raw body on every call —
+ * `overridesForPeriod` once per period, `capturedYear` at three separate
+ * call sites — so a sweep's decisions could disagree with each other about
+ * the same request, and paid a parse per period for the privilege. The
+ * reading is the deepening: one parse, and the scope verdict, the plan,
+ * the year, the per-period overrides and the filename hint are all read
+ * off it, so they cannot disagree.
+ */
+export interface GridRequestReading {
+  /** The fact half of the sweep-filter reading (measurement, sides, seen). */
+  filters: SweepFilterReading;
+  /** What a batch request may do with this request (ADR-0019/0044). */
+  scope: BatchScope;
+  /** The period code the request is filtered to (first of a list), or null. */
+  period: string | null;
+  /** The year the request is filtered to, or null when unreadable/absent. */
+  year: string | null;
+  /** The filename hint the body carries ("" when it carries none). */
+  filenameHint: string;
+  /** The period codes for a run of `count` months, from this request's own code. */
+  plan(count?: number): string[];
+  /** The full year plan narrowed to the codes a resume asks for. */
+  resumedPlan(codes: readonly string[]): string[];
+  /** Body overrides that re-request the grid for one period. */
+  overridesForPeriod(period: string, first: number, rows: number): Record<string, unknown>;
 }
 
 /**
- * The year the captured request is filtered to, or null.
- *
- * A batch sweeps every month of ONE year, so its filename has to name the year.
- * The grid's own period hint would otherwise produce a file named for a single
- * month -- a January export that quietly holds twelve -- which is the one name a
- * filing would never be checked against.
- *
- * An unmeasured grid has no year to read, because the table is what says where
- * that grid keeps it; null there is the same absence as a measured request that
- * does not carry the filter.
+ * The scope verdict for one parsed request. The same three answers
+ * `batchScope` used to give — `sweep`, `year`, `refused` — now read off the
+ * values the reading already derived instead of re-reading the body.
  */
-export function capturedYear(
+function scopeOf(
+  measurement: SweepFilterMeasurement | null,
+  periodAt: number,
+  period: string | null,
+  year: string | null,
+): BatchScope {
+  if (!measurement) return { kind: "refused", message: UNMEASURED_GRID_MESSAGE };
+
+  if (periodAt < 0) {
+    // No period filter: the portal is not filtering by month, so the grid shows
+    // the year as it stands. A year to name the file by is still required —
+    // without it, the file would be named for one month out of the many it
+    // holds.
+    if (year === null) {
+      return {
+        kind: "refused",
+        message: `Permintaan grid ini tidak punya filter ${measurement.year} yang bisa dibaca, jadi ekspor satu tahun belum bisa dijalankan.`,
+      };
+    }
+    return { kind: "year" };
+  }
+  // The period filter is read as the LIST it may be, and the plan is built from
+  // the one code it carries: a grid whose filter holds several codes is still
+  // one grid, and the sweep replaces the whole filter with one code at a time.
+  if (period === null || periodPrefix(period) === null) {
+    return { kind: "refused", message: UNRECOGNISED_PERIOD_MESSAGE };
+  }
+  if (year === null) {
+    return {
+      kind: "refused",
+      message: `Permintaan grid ini tidak punya filter ${measurement.year} yang bisa dibaca, jadi ekspor satu tahun belum bisa dijalankan.`,
+    };
+  }
+  return { kind: "sweep" };
+}
+
+/**
+ * Read one captured Grid request, once.
+ *
+ * `overridesForPeriod` throws when the captured body has no measured period
+ * filter: a batch silently requested without one would scrape the SAME
+ * period twelve times and report twelve periods' worth of one month's rows.
+ * An unmeasured grid gets the same throw, because it has no period filter
+ * this module is allowed to trust. The rewritten value is ONE CODE as a
+ * plain string, whatever the captured filter held (ADR-0043), written back
+ * under the key the body was read from (grid-request.ts).
+ */
+export function readCapturedGridRequest(
   capturedRawBody: string,
   source: ExportSource | null | undefined,
-): string | null {
-  const filters = filtersOf(parseGridBody(capturedRawBody));
+): GridRequestReading {
+  const body = parseGridBody(capturedRawBody);
+  const filters = filtersOf(body);
   const measurement = measuredSweepFilters(source);
-  if (!measurement) return null;
-  const side = yearSide(filters, measurement);
-  if (!side) return null;
-  const text = side.value.trim();
-  return YEAR_SHAPE.test(text) ? text : null;
+  const periodAt = measurement ? periodFilterIndex(filters, measurement) : -1;
+  const period = periodAt >= 0 ? periodCodeOf(filters[periodAt]) : null;
+  const yearSideValue = measurement ? yearSide(filters, measurement) : null;
+  const yearText = yearSideValue?.value.trim() ?? "";
+  const year = YEAR_SHAPE.test(yearText) ? yearText : null;
+
+  const plan = (count = 12): string[] => planPeriods(period ?? "", count);
+
+  return {
+    filters: {
+      measurement,
+      period: periodAt >= 0 ? periodSide(filters[periodAt]) : null,
+      year: yearSideValue,
+      seen: filters
+        .map((filter) => String(filter?.PropertyName ?? ""))
+        .filter((name) => name.length > 0),
+    },
+    scope: scopeOf(measurement, periodAt, period, year),
+    period,
+    year,
+    filenameHint: source ? (filenameHintFromGridBody(body, source) ?? "") : "",
+    plan,
+    resumedPlan: (codes) => plan().filter((code) => codes.includes(code)),
+    overridesForPeriod: (periodCodeValue, first, rows) => {
+      if (!measurement || periodAt < 0) {
+        throw new Error(
+          `Request tidak punya filter ${measurement?.period ?? "masa"} — batch masa tidak bisa dijalankan.`,
+        );
+      }
+      const next = filters.map((f, i) => (i === periodAt ? { ...f, Value: periodCodeValue } : { ...f }));
+      // Written back under the key the body was read from: a body that spells it
+      // `filters` must not be answered with `Filters`, because the portal would
+      // then read a body whose period filter it never received.
+      return { [filtersKeyOf(body)]: next, First: first, Rows: rows };
+    },
+  };
 }
 
 /** One side of a sweep-filter reading: the filter's name and the value it carries. */
@@ -383,42 +450,13 @@ function periodSide(filter: GridFilter | undefined): SweepFilterSide {
 }
 
 /**
- * Reads what a captured request offers a sweep, without judging it.
- *
- * The reading is the FACT and `describeSweepFilters` is the wording; the split
- * exists so the guard's decision can be logged on a live grid without a test
- * having to assert against an Indonesian log line. Nothing here decides whether
- * a sweep may run — `batchScopeError` does, from the same reading.
- */
-export function readSweepFilters(
-  capturedRawBody: string,
-  source: ExportSource | null | undefined,
-): SweepFilterReading {
-  const body = parseGridBody(capturedRawBody);
-  const filters = filtersOf(body);
-  const measurement = measuredSweepFilters(source);
-  const periodAt = measurement ? periodFilterIndex(filters, measurement) : -1;
-  return {
-    measurement,
-    period: periodAt >= 0 ? periodSide(filters[periodAt]) : null,
-    year: measurement ? yearSide(filters, measurement) : null,
-    seen: filters
-      .map((filter) => String(filter?.PropertyName ?? ""))
-      .filter((name) => name.length > 0),
-  };
-}
-
-/**
  * One line naming what a captured request offered a sweep — printed by
  * scraper-actions before the guard can refuse, so a refusal arrives with the
  * spelling the table would have to learn and an unmeasured grid says that is
- * what it is.
+ * what it is. Takes the reading's fact half (`GridRequestReading.filters`);
+ * the split between fact and wording is unchanged.
  */
-export function describeSweepFilters(
-  capturedRawBody: string,
-  source: ExportSource | null | undefined,
-): string {
-  const reading = readSweepFilters(capturedRawBody, source);
+export function describeSweepFilters(reading: SweepFilterReading): string {
   const seen = reading.seen.length > 0 ? reading.seen.join(", ") : "none";
   if (!reading.measurement) return `grid belum terukur · filters seen: ${seen}`;
   return [
@@ -485,41 +523,3 @@ export type BatchScope =
   | { kind: "sweep" }
   | { kind: "year" }
   | { kind: "refused"; message: string };
-
-export function batchScope(
-  capturedRawBody: string,
-  source: ExportSource | null | undefined,
-): BatchScope {
-  const measurement = measuredSweepFilters(source);
-  if (!measurement) return { kind: "refused", message: UNMEASURED_GRID_MESSAGE };
-
-  const filters = filtersOf(parseGridBody(capturedRawBody));
-  const periodAt = periodFilterIndex(filters, measurement);
-  if (periodAt < 0) {
-    // No period filter: the portal is not filtering by month, so the grid shows
-    // the year as it stands. A year to name the file by is still required —
-    // without it, the file would be named for one month out of the many it
-    // holds.
-    if (capturedYear(capturedRawBody, source) === null) {
-      return {
-        kind: "refused",
-        message: `Permintaan grid ini tidak punya filter ${measurement.year} yang bisa dibaca, jadi ekspor satu tahun belum bisa dijalankan.`,
-      };
-    }
-    return { kind: "year" };
-  }
-  // The period filter is read as the LIST it may be, and the plan is built from
-  // the one code it carries: a grid whose filter holds several codes is still
-  // one grid, and the sweep replaces the whole filter with one code at a time.
-  const periodCode = periodCodeOf(filters[periodAt]);
-  if (periodCode === null || periodPrefix(periodCode) === null) {
-    return { kind: "refused", message: UNRECOGNISED_PERIOD_MESSAGE };
-  }
-  if (capturedYear(capturedRawBody, source) === null) {
-    return {
-      kind: "refused",
-      message: `Permintaan grid ini tidak punya filter ${measurement.year} yang bisa dibaca, jadi ekspor satu tahun belum bisa dijalankan.`,
-    };
-  }
-  return { kind: "sweep" };
-}

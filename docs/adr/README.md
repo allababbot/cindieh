@@ -50,3 +50,4 @@ ADRs are numbered in `docs/adr/` (one per decision). Each file states its own de
 | 0044 | [A grid that already shows the year is taken as it is](0044-a-grid-that-already-shows-the-year-is-taken-as-it-is.md) | Accepted |
 | 0045 | [A filtered PDF download searches the year, not the two months on screen](0045-a-filtered-pdf-download-searches-the-year.md) | Accepted |
 | 0046 | [A reference search probes exactly, then scans the shown scope on the client](0046-a-reference-search-scans-the-shown-scope-on-the-client.md) | Accepted — supersedes 0012 |
+| 0047 | [Six seams deepened after the architecture review](0047-six-seams-deepened.md) | Accepted |

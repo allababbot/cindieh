@@ -15,7 +15,7 @@ import { isEfakturPage } from "./page-context";
 import { showPanel, updatePanelProgress, updatePanelError } from "./ui-badge";
 import { getMultiInvoiceNumbers } from "./ui-filters";
 import { postToScraper } from "./bridge";
-import { debugError, debugLog, debugWarn } from "./debug";
+import { debugError, debugLog } from "./debug";
 import { getPreferences } from "./preferences";
 import {
   findMissingInvoices,
@@ -25,10 +25,6 @@ import {
 import { failedPeriods, finishedPeriods, missingPeriods } from "./sweep";
 import { runLifecycle, type ExportFormat, type StopOptions } from "./run-lifecycle";
 import { shouldConfirmBulkDownload } from "../shared/extension-preferences";
-
-// ── Constants ────────────────────────────────────────
-
-const SEARCH_CLICK_DELAY_MS = 100;
 
 // ── Dependencies interface ────────────────────────────
 // All browser/DOM dependencies needed by the action functions.
@@ -112,34 +108,6 @@ export function createActionDeps(getExportMode: () => ExportMode): ActionDeps {
 }
 
 // ── Functions ────────────────────────────────────────
-
-/**
- * Helper: find and click the search/refresh button.
- *
- * `scheduleDelay` defaults to the global setTimeout in production; tests pass
- * a stub to capture the click without touching the DOM timer.
- */
-export function triggerSearch(
-  scheduleDelay: (fn: () => void, ms: number) => unknown = setTimeout,
-  shouldClick: () => boolean = () => true,
-): void {
-  const searchBtn = Array.from(document.querySelectorAll("button")).find((btn) => {
-    // Ignore Cindieh's own injected buttons (they use pi-search/pi-refresh icons)
-    if (btn.id?.startsWith("ch-")) return false;
-    const text = btn.textContent?.toLowerCase() || "";
-    const hasIcon = !!btn.querySelector(".pi-search, .pi-refresh, .pi-filter");
-    return text.includes("cari") || text.includes("refresh") || hasIcon;
-  }) as HTMLButtonElement;
-
-  if (searchBtn) {
-    debugLog("Triggering search via button:", searchBtn.textContent?.trim());
-    scheduleDelay(() => {
-      if (shouldClick()) searchBtn.click();
-    }, SEARCH_CLICK_DELAY_MS);
-  } else {
-    debugWarn("Could not find search/refresh button");
-  }
-}
 
 export function applyMultiInvoiceFilter(
   d: Record<string, unknown>[],

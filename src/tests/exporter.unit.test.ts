@@ -10,6 +10,8 @@ import {
   writeXlsxFile,
   generateDynamicFilename,
   downloadWorkbookFile,
+  downloadXLSXFile,
+  downloadCSVFile,
   createXlsxChunkLoader,
   resultNumberFormats,
   RESULT_DIFFERENCE_FORMAT,
@@ -482,6 +484,70 @@ describe("downloadWorkbookFile", () => {
 		URL.createObjectURL = originalCreate;
 		URL.revokeObjectURL = originalRevoke;
 		(globalThis as unknown as { document: unknown }).document = originalDocument;
+	});
+});
+
+// ============================================================
+// downloadXLSXFile / downloadCSVFile — the AOA writers behind the
+// result-export seam, driven through a fake SheetJS loader so the
+// lazy entry points are measured without awaiting the real chunk.
+// ============================================================
+describe("downloadXLSXFile / downloadCSVFile", () => {
+	it("loads SheetJS through the injected loader and downloads the workbook", async () => {
+		const doc = stubFakeDom().doc;
+		const created: FakeEl[] = [];
+		const create = doc.createElement.bind(doc);
+		vi.spyOn(doc, "createElement").mockImplementation((tag) => {
+			const el = create(tag);
+			created.push(el);
+			return el;
+		});
+		vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:cindieh");
+		vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+		const loadXlsx = vi.fn(async () => XLSX as unknown as XlsxModule);
+
+		await downloadXLSXFile([["A"], [1]], "hasil.xlsx", "Sheet1", {}, loadXlsx);
+
+		expect(loadXlsx).toHaveBeenCalledOnce();
+		const anchor = created[created.length - 1];
+		expect(anchor.download).toBe("hasil.xlsx");
+		expect(anchor.clicks).toBe(1);
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	it("propagates a failed chunk load to the caller (the seam reports it)", async () => {
+		const loadXlsx = vi.fn(async () => {
+			throw new Error("chunk tidak tersedia");
+		});
+		await expect(
+			downloadXLSXFile([["A"]], "hasil.xlsx", "Sheet1", {}, loadXlsx),
+		).rejects.toThrow("chunk tidak tersedia");
+	});
+
+	it("writes the AOA grid as a BOM-prefixed CSV under the given name", async () => {
+		const doc = stubFakeDom().doc;
+		const created: FakeEl[] = [];
+		const create = doc.createElement.bind(doc);
+		vi.spyOn(doc, "createElement").mockImplementation((tag) => {
+			const el = create(tag);
+			created.push(el);
+			return el;
+		});
+		const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:cindieh");
+		vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+		downloadCSVFile([["A", "B"], ["x,y", 2]], "hasil.csv");
+
+		const anchor = created[created.length - 1];
+		expect(anchor.download).toBe("hasil.csv");
+		expect(anchor.clicks).toBe(1);
+		const blob = createObjectURL.mock.calls[0][0] as Blob;
+		const bytes = new Uint8Array(await blob.arrayBuffer());
+		expect([...bytes.slice(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+		expect(await blob.text()).toContain('"x,y",2');
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
 	});
 });
 

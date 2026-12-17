@@ -9,7 +9,7 @@
 // regression — new logic shipping without tests — does. Raise them as coverage
 // improves; never lower them to make a red build green.
 //
-// Measured 2026-10-22 on the whole suite (2148 tests, 68 test files). The
+// Measured 2026-12-17 on the whole suite (2297 tests, 76 test files). The
 // modules that hold the baseline down are recorded in AGENTS.md so a low number
 // reads as a known gap rather than a mystery.
 
@@ -102,7 +102,13 @@ export default defineConfig({
       // reader that takes one code out of a list, the guard that refuses a value
       // that is not one code, and the sweep that writes one code back as a string
       // all arrived with their own cases, so scrape-batch.ts' branches went from
-      // 91.54 to 97.75.
+      // 91.54 to 97.75 — and now raised to 95.5/90.5/94.8/96.6 by the six seam
+      // deepenings (ADR-0047): the toolbar's button state, the MAIN world's
+      // captured-request/filter state, the sweep's one-reading, the isolated
+      // Referensi search, result-sheet Export and the shared search-button
+      // matcher each moved decisions into modules with their own suites, and
+      // exporter's file writers lost their uncovered lines to a fake-loader
+      // seam. The measured numbers are 95.9/90.93/95.19/97.03.
       //
       // The cushion is deliberately ~0.4 points, the same gap the floors have
       // always kept: enough that ordinary churn cannot redden the build, small
@@ -116,10 +122,10 @@ export default defineConfig({
       // is covered directly. Do not paper the gap over by lowering a floor; move
       // it by testing the seam underneath.
       thresholds: {
-        statements: 94.9,
-        branches: 90.2,
-        functions: 93.3,
-        lines: 95.9,
+        statements: 95.5,
+        branches: 90.5,
+        functions: 94.8,
+        lines: 96.6,
       },
     },
   },

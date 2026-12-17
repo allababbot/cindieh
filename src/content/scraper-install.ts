@@ -31,7 +31,7 @@ import {
 } from "./page-context";
 import { extractMasaPajak } from "./tax-date";
 import { debugLog, debugError } from "./debug";
-import type { CapturedRequest, ScrapeMessage } from "./scraper-types";
+import type { ScrapeMessage } from "./scraper-types";
 import { batchMonthCount, resumePeriodCodes } from "./scrape-batch";
 import {
   startScraping,
@@ -51,11 +51,12 @@ import {
 } from "./scraper-pdf";
 import { createFetchDownloadInterceptor } from "./scraper-fetch";
 import { createDownloadNets } from "./scraper-nets";
-import { createXhrPatches, type FilterState } from "./scraper-xhr-patches";
+import { createXhrPatches } from "./scraper-xhr-patches";
 import { createMessageDispatcher, type MessageEventLike } from "./postmessage-guard";
 import { createScrapeRuns } from "./scraper-run";
 import { readPacingFromPageWorld } from "./page-pacing";
-import { REFERENCE_EXACT_MATCH_MODE, REFERENCE_FIELD } from "./reference-search";
+import { REFERENCE_FIELD } from "./reference-search";
+import { createScraperState } from "./scraper-state";
 import { createReferenceSearch, type ReferenceSearchHandle } from "./reference-search-run";
 
 /**
@@ -148,6 +149,12 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
 
   const runs = createScrapeRuns();
 
+  // The captured Grid request, the extension filter state and the
+  // exact filter's ownership — one holder (scraper-state.ts), from
+  // which the context halves and the patch/search deps below are
+  // derived. This wiring reaches it only through that interface.
+  const state = createScraperState();
+
   // The client-side reference search (ADR-0046), created further down
   // once the filter state it writes to exists. Declared here so the
   // run machinery above can cancel it the moment a Run starts; null
@@ -182,18 +189,12 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     getPacing: readPacingFromPageWorld,
 
     // ── Request capture ────────────────────────────────
-    getLastCaptured: () => lastCaptured,
-    getLastCapturedTime: () => lastCapturedTime,
+    getLastCaptured: () => state.captured(),
+    getLastCapturedTime: () => state.capturedAt(),
     getVisibleGridSource,
     getCurrentPageSource: getPageExportSource,
     isWithholdingPage,
-    subscribeCapture: (fn) => {
-      captureSubscribers.push(fn);
-      return () => {
-        const idx = captureSubscribers.indexOf(fn);
-        if (idx > -1) captureSubscribers.splice(idx, 1);
-      };
-    },
+    subscribeCapture: (fn) => state.subscribeCapture(fn),
     queryElement: (selector) => document.querySelector(selector),
     queryAllButtons: () => Array.from(document.querySelectorAll("button")),
     clickElement: (el) => (el as HTMLElement).click(),
@@ -212,7 +213,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     // but the Run now owns it, so a superseded probe's late retreat
     // must not clear the filter this Run is scraping with.
     referenceSearch?.cancel();
-    exactFilterOwner = null;
+    state.adoptExactFilter();
     const page = location.href;
     const isCurrent = () => run.isCurrent() && location.href === page;
     const runCtx: ScraperContext = {
@@ -266,24 +267,20 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
 
       RESET_SCRAPER: () => {
         // Called on SPA navigation to prevent stale state from leaking
-        // into the new page. Resets running flags, captured request cache,
-        // filter state, and pending capture subscribers.
+        // into the new page. Resets running flags, the reference
+        // search, the invoice row map, and — through the holder's one
+        // clear — the captured request cache, filter state, pending
+        // capture subscribers and exact-filter ownership.
         runs.cancel();
         referenceSearch?.cancel();
-        lastCaptured = null;
-        lastCapturedTime = 0;
-        captureSubscribers.length = 0;
+        state.clear();
         invoiceRowMap.clear();
-        for (const key of Object.keys(filterState)) {
-          delete filterState[key];
-        }
-        exactFilterOwner = null;
         debugLog("Scraper state reset via RESET_SCRAPER");
       },
 
       START_PDF_DOWNLOAD: (msg) => {
         if (runs.isRunning()) return;
-        if (!lastCaptured) {
+        if (!state.captured()) {
           sendToContent({
             type: "SCRAPE_ERROR",
             message: "Tidak ada data request yang tersimpan. Silakan jalankan ekspor terlebih dahulu.",
@@ -291,7 +288,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
           });
           return;
         }
-        const captured = lastCaptured;
+        const captured = state.captured()!;
         runAction(msg, (runCtx) => startPdfDownload(msg.data as Record<string, unknown>[], captured, runCtx));
       },
 
@@ -301,7 +298,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
           debugLog("SCRAPE_BY_INVOICES blocked: already running");
           return;
         }
-        if (!lastCaptured) {
+        if (!state.captured()) {
           sendToContent({
             type: "SCRAPE_ERROR",
             message: "Tidak ada request tersimpan.",
@@ -309,7 +306,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
           });
           return;
         }
-        const captured = lastCaptured;
+        const captured = state.captured()!;
         runAction(msg, (runCtx) => scrapeByInvoices(msg.invoiceNumbers as string[], captured, runCtx));
       },
 
@@ -324,9 +321,8 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
 
         if (hasValue) {
           // Invalidate cache when filter changes to ensure a fresh request
-          lastCaptured = null;
-          lastCapturedTime = 0;
-          filterState[field] = {
+          state.invalidateCapture();
+          state.setFilter(field, {
             value,
             // Arrays are identity lookups (No. Faktur); a string takes the
             // caller's mode, defaulting to the wide match older callers expect.
@@ -335,15 +331,15 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
               : typeof msg.matchMode === "string" && msg.matchMode
                 ? msg.matchMode
                 : "contains",
-          };
+          });
         } else {
-          delete filterState[field];
+          state.removeFilter(field);
         }
         // A legacy filter message is not the reference search, so it
         // takes the Reference filter's ownership away from any search
         // whose probe is still in flight; it also makes the cached
         // scope rows stale (ADR-0046).
-        if (field === REFERENCE_FIELD) exactFilterOwner = null;
+        if (field === REFERENCE_FIELD) state.releaseExactFilterOwnership();
         referenceSearch?.invalidateScanCache();
       },
 
@@ -357,8 +353,8 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
       CLEAR_FILTERS: (msg) => {
         const { fields } = msg;
         if (Array.isArray(fields)) {
-          fields.forEach((f: string) => delete filterState[f]);
-          if (fields.includes(REFERENCE_FIELD)) exactFilterOwner = null;
+          fields.forEach((f: string) => state.removeFilter(f));
+          if (fields.includes(REFERENCE_FIELD)) state.releaseExactFilterOwnership();
           referenceSearch?.invalidateScanCache();
         }
       },
@@ -494,19 +490,6 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     buildDummyResponse: buildSabotagedResponseJson,
   }));
 
-  // ── Filter state & request cache ──────────────────
-
-  const filterState: FilterState = {};
-  const captureSubscribers: ((req: CapturedRequest) => void)[] = [];
-  let lastCaptured: CapturedRequest | null = null;
-  let lastCapturedTime = 0;
-  // Which writer owns filterState.Reference: the token of the search
-  // that set it, or null once a Run adopted the filter, a legacy filter
-  // message changed it, or it was cleared. A superseded probe clears
-  // the exact filter only while its own search still owns it, so a late
-  // retreat cannot delete a newer search's filter or a Run's (ADR-0046).
-  let exactFilterOwner: number | null = null;
-
   // ── Client-side reference search (ADR-0046) ──────────────────────────────
   // The orchestration lives in reference-search-run.ts; what is bound
   // here is only the page-world work it needs: a grid template
@@ -559,14 +542,13 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         },
       };
       // The scan's scope is the masa/year/status the grid shows
-      // (ADR-0046). An active No. Faktur filter sits in filterState and
+      // (ADR-0046). An active No. Faktur filter sits in the holder's filter state and
       // send() would re-inject it into every scan page, silently
       // narrowing the rows scanned while the scope signature ignores
       // it — so hold it aside for the scan and put it back afterwards.
       // (The Reference filter needs no holding: the search clears it
       // itself before scanning, and the rewrite serves the matches.)
-      const invoiceFilter = filterState["TaxInvoiceNumber"];
-      delete filterState["TaxInvoiceNumber"];
+      const invoiceFilter = state.takeFilter("TaxInvoiceNumber");
       try {
         const result = await scrapePaginated(template, step, refCtx);
         // Truncated when the server's own total says more rows exist
@@ -580,26 +562,14 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
         // Restore only into an empty slot — a filter set while the
         // scan ran is newer than the one held aside and must not be
         // overwritten by it.
-        if (invoiceFilter && !filterState["TaxInvoiceNumber"]) {
-          filterState["TaxInvoiceNumber"] = invoiceFilter;
-        }
+        state.restoreFilterIfAbsent("TaxInvoiceNumber", invoiceFilter);
       }
     },
-    setExactFilter: (value, token) => {
-      if (value) {
-        filterState[REFERENCE_FIELD] = { value, matchMode: REFERENCE_EXACT_MATCH_MODE };
-        exactFilterOwner = token;
-      } else {
-        delete filterState[REFERENCE_FIELD];
-        exactFilterOwner = null;
-      }
-    },
-    clearExactFilterIfCurrent: (value, token) => {
-      if (exactFilterOwner === token && filterState[REFERENCE_FIELD]?.value === value) {
-        delete filterState[REFERENCE_FIELD];
-        exactFilterOwner = null;
-      }
-    },
+    // The exact filter's ownership lives with the holder now
+    // (scraper-state.ts); these bindings are the search's own seam.
+    setExactFilter: (value, token) => state.setExactFilter(value, token),
+    clearExactFilterIfCurrent: (value, token) =>
+      state.clearExactFilterIfCurrent(value, token),
     isBusy: () => runs.isRunning(),
     now: () => Date.now(),
     emit: sendToContent,
@@ -621,7 +591,7 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
     xhrPrototype: env.xhrPrototype,
     session: pdfSession,
     wireNativeDownloadListener: (xhr) => wireNativeDownloadXhrListener(xhr, pdfSession),
-    getFilterState: () => filterState,
+    getFilterSnapshot: () => state.filterSnapshot(),
     getPageSource: () => getPageExportSource(),
     inferSource: (url) => inferCapturedSource(url),
     invoiceRowMap,
@@ -633,17 +603,16 @@ export function installScraper(env: ScraperEnv): InstalledScraper {
       // fail loudly — both flows simply announce "Tidak ada data request yang
       // tersimpan" and stop, while a scrape (which waits for a fresh capture)
       // keeps working, so `scraper-install.unit.test.ts` pins it.
-      lastCaptured = captured;
-      lastCapturedTime = Date.now();
+      state.storeCapture(captured, Date.now());
       // A captured request from a DIFFERENT scope means the grid moved
       // (masa/year/status changed): the cached scan rows are stale. A
       // same-scope capture — including the portal request serving our
-      // own search result — leaves them in place until the TTL.
+      // own search result — leaves them in place until the TTL. This
+      // observation runs between storing and waking the waiters, as it
+      // did when the fields were local lets.
       referenceSearch?.observeCaptured(captured);
       // Capture subscribers are one-shot: taken, then drained.
-      const subs = [...captureSubscribers];
-      captureSubscribers.length = 0;
-      subs.forEach((s) => s(captured));
+      state.publishCapture(captured);
     },
     logError: debugError,
   });

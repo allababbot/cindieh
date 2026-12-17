@@ -10,11 +10,14 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  batchScope,
-  capturedPeriod,
-  capturedYear,
   measuredSweepFilters,
+  readCapturedGridRequest,
 } from "../content/scrape-batch";
+
+/** The one reading of a captured body — period, year and scope are read off it. */
+function readingOf(raw: string, source: Parameters<typeof readCapturedGridRequest>[1]) {
+  return readCapturedGridRequest(raw, source);
+}
 import {
   EFAKTUR_SOURCES,
   capturedFilters,
@@ -98,8 +101,8 @@ describe("the fixture covers every e-Faktur grid", () => {
       expect(fixture.captured).toBe(true);
       expect(fixture.capturedOn).toBe(capturedOn);
       expect(fixture.url).toBe(url);
-      expect(capturedPeriod(fixture.rawBody, source)).toBe(period);
-      expect(capturedYear(fixture.rawBody, source)).toBe("2026");
+      expect(readingOf(fixture.rawBody, source).period).toBe(period);
+      expect(readingOf(fixture.rawBody, source).year).toBe("2026");
     },
   );
 });
@@ -122,11 +125,11 @@ describe("the capture agrees with the measured table and the guard", () => {
       expect(names).toContain(measurement.year);
       // A measured grid's own capture carries both filters, so the batch sweeps
       // it — the twelve months, one request each.
-      expect(batchScope(rawBodyOf(source), source)).toEqual({ kind: "sweep" });
+      expect(readingOf(rawBodyOf(source), source).scope).toEqual({ kind: "sweep" });
     } else {
       // Not measured ⇒ the year-wide export refuses here, whatever the body
       // looks like. That is the whole promise of MEASURED_SWEEP_FILTERS.
-      const scope = batchScope(rawBodyOf(source), source);
+      const scope = readingOf(rawBodyOf(source), source).scope;
       expect(scope.kind).toBe("refused");
       expect(scope.kind === "refused" && scope.message).toMatch(/belum pernah diukur/);
     }

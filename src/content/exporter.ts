@@ -227,14 +227,19 @@ export function downloadWorkbookFile(
  * ui-comparer.ts — whose rows are already shaped and labeled. json_to_sheet
  * would add nothing but overhead there. Keep the two writers distinct; they
  * serve different data shapes.
+ *
+ * `loadXlsx` defaults to the lazy chunk loader (ADR-0013) and is a
+ * parameter so a test can hand in a fake SheetJS adapter instead of
+ * awaiting the real chunk — the seam the result-export tests use.
  */
 export async function downloadXLSXFile(
   rows: readonly (readonly unknown[])[],
   filename: string,
   sheetName = "Sheet1",
   options: AoaXLSXOptions = {},
+  loadXlsx: () => Promise<XlsxModule> = loadXLSX,
 ): Promise<void> {
-  downloadWorkbookFile(await loadXLSX(), rows, filename, sheetName, options);
+  downloadWorkbookFile(await loadXlsx(), rows, filename, sheetName, options);
 }
 
 /**

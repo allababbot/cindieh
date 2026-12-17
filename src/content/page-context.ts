@@ -1,5 +1,5 @@
 import { extractYear, extractMonth } from "./tax-date";
-import { GRID_FILTER_NAMES, filterValueOf, filtersOf, parseGridBody } from "./grid-request";
+import { GRID_FILTER_NAMES, filterValueOf, filtersOf, parseGridBody, type GridBody } from "./grid-request";
 
 export type ExportSource =
 	| "OUTPUT_TAX"
@@ -397,7 +397,21 @@ export function extractFilenameHintFromBody(
 	rawBody: string,
 	source: ExportSource,
 ): string | undefined {
-	const body = parseGridBody(rawBody);
+	return filenameHintFromGridBody(parseGridBody(rawBody), source);
+}
+
+/**
+ * The filename hint of an ALREADY-PARSED grid body.
+ *
+ * Split from `extractFilenameHintFromBody` so a caller that has parsed the
+ * body for its own reading (scrape-batch.ts) does not parse it a second
+ * time just to name the file: the hint is read off the same filters the
+ * reading already holds.
+ */
+export function filenameHintFromGridBody(
+	body: GridBody | null,
+	source: ExportSource,
+): string | undefined {
 	const filters = filtersOf(body);
 
 	if (source === "INPUT_TAX") {

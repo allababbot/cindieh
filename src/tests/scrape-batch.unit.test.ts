@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   MEASURED_SWEEP_FILTERS,
-  capturedPeriod,
-  overridesForPeriod,
-  periodCode,
-  periodPrefix,
-  planPeriods,
+  readCapturedGridRequest,
 } from "../content/scrape-batch";
 import {
   capturedFilters,
@@ -21,51 +17,64 @@ const YEAR_PROPERTY = MEASURED_SWEEP_FILTERS.OUTPUT_TAX?.year ?? "";
 
 // The captured body — the portal's own request of 2026-10-06, kept in
 // grid-requests.ts with its provenance — rather than a body described here. The
-// readers below are then proved against what the portal actually sends.
+// reading below is then proved against what the portal actually sends.
 const CAPTURED = rawBodyOf(SOURCE);
 
-describe("the portal's period code", () => {
-  it("splits the fixed prefix from the month", () => {
-    // Measured live: TD.00708 is August.
-    expect(periodPrefix("TD.00708")).toBe("TD.007");
-    expect(periodCode("TD.007", 8)).toBe("TD.00708");
-  });
+/** The one reading of a body on the measured grid. */
+function readingOf(raw: string, source: EfakturSource = SOURCE) {
+  return readCapturedGridRequest(raw, source);
+}
 
-  it("plans twelve periods from the captured value alone", () => {
-    expect(planPeriods("TD.00708")).toEqual([
+/** A captured-shaped body carrying one period value (and the year). */
+function bodyWithPeriod(value: unknown): string {
+  return rawBodyWithFilters(SOURCE, [
+    { PropertyName: PERIOD_PROPERTY, Value: value },
+    { PropertyName: YEAR_PROPERTY, Value: "2026" },
+  ]);
+}
+
+describe("the portal's period code, through the reading", () => {
+  it("reads the period the captured request is on, and plans twelve from it", () => {
+    const reading = readingOf(CAPTURED);
+    // Measured live: TD.00708 is August, and the plan is the portal's own
+    // twelve codes derived from that one value.
+    expect(reading.period).toBe("TD.00708");
+    expect(reading.plan()).toEqual([
       "TD.00701", "TD.00702", "TD.00703", "TD.00704",
       "TD.00705", "TD.00706", "TD.00707", "TD.00708",
       "TD.00709", "TD.00710", "TD.00711", "TD.00712",
     ]);
+    expect(reading.year).toBe("2026");
+  });
+
+  it("reads no period from a body with no filters", () => {
+    expect(readingOf("{}").period).toBeNull();
+    expect(readingOf("{}").plan()).toEqual([]);
+  });
+
+  it("plans from the first code of PPN Masukan's list-valued period (ADR-0043)", () => {
+    expect(readingOf(rawBodyOf("INPUT_TAX"), "INPUT_TAX").period).toBe("TD.00709");
   });
 
   it("refuses to plan when the captured value is not a period code", () => {
     // Guessing here is what would produce twelve empty months that read as
     // "this taxpayer has no data".
-    expect(planPeriods("")).toEqual([]);
-    expect(planPeriods("2026")).toEqual([]);
-    expect(planPeriods("TD.00713")).toEqual([]); // no month 13
-    expect(planPeriods("TD.00700")).toEqual([]);
+    expect(readingOf(bodyWithPeriod("")).plan()).toEqual([]);
+    expect(readingOf(bodyWithPeriod("2026")).plan()).toEqual([]);
+    expect(readingOf(bodyWithPeriod("TD.00713")).plan()).toEqual([]); // no month 13
+    expect(readingOf(bodyWithPeriod("TD.00700")).plan()).toEqual([]);
   });
 
   it("plans fewer periods when asked for fewer", () => {
-    expect(planPeriods("TD.00708", 3)).toEqual(["TD.00701", "TD.00702", "TD.00703"]);
-    expect(planPeriods("TD.00708", 0)).toEqual([]);
-    expect(planPeriods("TD.00708", 99)).toHaveLength(12);
-  });
-
-  it("reads the period the captured request is on", () => {
-    expect(capturedPeriod(CAPTURED, SOURCE)).toBe("TD.00708");
-    expect(capturedPeriod("{}", SOURCE)).toBeNull();
-    // PPN Masukan sends the selected month as a LIST of codes; the plan is
-    // built from the first one (ADR-0043).
-    expect(capturedPeriod(rawBodyOf("INPUT_TAX"), "INPUT_TAX")).toBe("TD.00709");
+    expect(readingOf(CAPTURED).plan(3)).toEqual(["TD.00701", "TD.00702", "TD.00703"]);
+    expect(readingOf(CAPTURED).plan(0)).toEqual([]);
+    expect(readingOf(CAPTURED).plan(99)).toHaveLength(12);
   });
 });
 
 describe("re-requesting the grid for one period", () => {
   it("changes the period and nothing else", () => {
-    const overrides = overridesForPeriod(CAPTURED, "TD.00701", 0, 500, SOURCE) as {
+    const overrides = readingOf(CAPTURED).overridesForPeriod("TD.00701", 0, 500) as {
       Filters: Record<string, unknown>[];
       First: number;
       Rows: number;
@@ -94,9 +103,14 @@ describe("re-requesting the grid for one period", () => {
     });
   });
 
-  it("does not mutate the captured body", () => {
+  it("derives every period's overrides from the one parse, without mutating the body", () => {
+    const reading = readingOf(CAPTURED);
+    const first = reading.overridesForPeriod("TD.00701", 0, 500) as { Filters: { Value: unknown }[] };
+    const second = reading.overridesForPeriod("TD.00702", 0, 500) as { Filters: { Value: unknown }[] };
+    expect(first.Filters[0].Value).toBe("TD.00701");
+    expect(second.Filters[0].Value).toBe("TD.00702");
+    // The captured body itself is untouched by either derivation.
     const before = JSON.parse(CAPTURED) as { Filters: { Value: unknown }[] };
-    overridesForPeriod(CAPTURED, "TD.00701", 0, 500, SOURCE);
     expect(before.Filters[0].Value).toBe("TD.00708");
   });
 
@@ -106,14 +120,14 @@ describe("re-requesting the grid for one period", () => {
     // twelve months of a grid nobody has read is a file the user cannot trust.
     const body = rawBodyOf(SOURCE);
 
-    expect(() => overridesForPeriod(body, "TD.00701", 0, 500, "SPT_A2")).toThrow();
+    expect(() => readCapturedGridRequest(body, "SPT_A2").overridesForPeriod("TD.00701", 0, 500)).toThrow();
   });
 
   it("rewrites PPN Masukan's list-valued period as the one code the portal reads", () => {
     // Measured on the portal (ADR-0043): the LIST is what the portal sends and
     // the STRING is what it reads, with the filter's own MatchMode kept.
     const captured = rawBodyOf("INPUT_TAX");
-    const overrides = overridesForPeriod(captured, "TD.00701", 0, 500, "INPUT_TAX") as {
+    const overrides = readingOf(captured, "INPUT_TAX").overridesForPeriod("TD.00701", 0, 500) as {
       Filters: Record<string, unknown>[];
     };
     expect(overrides.Filters[0]).toEqual({
@@ -134,9 +148,9 @@ describe("re-requesting the grid for one period", () => {
       SOURCE,
       capturedFilters(SOURCE).filter((filter) => filter.PropertyName !== PERIOD_PROPERTY),
     );
-    expect(() => overridesForPeriod(body, "TD.00701", 0, 500, SOURCE)).toThrow(/TaxInvoicePeriod/);
-    expect(() => overridesForPeriod("{}", "TD.00701", 0, 500, SOURCE)).toThrow(/TaxInvoicePeriod/);
-    expect(() => overridesForPeriod("not json", "TD.00701", 0, 500, SOURCE)).toThrow(
+    expect(() => readingOf(body).overridesForPeriod("TD.00701", 0, 500)).toThrow(/TaxInvoicePeriod/);
+    expect(() => readingOf("{}").overridesForPeriod("TD.00701", 0, 500)).toThrow(/TaxInvoicePeriod/);
+    expect(() => readingOf("not json").overridesForPeriod("TD.00701", 0, 500)).toThrow(
       /TaxInvoicePeriod/,
     );
   });

@@ -10,6 +10,7 @@
 import type { CapturedRequest } from "./scraper-types";
 import { debugLog, debugWarn } from "./debug";
 import { abortError, type CaptureContext } from "./scraper-context";
+import { isPortalSearchButton, SEARCH_BUTTON_ICON_CLASSES } from "./search-button";
 
 // ── Context
 // The request-capture members (getLastCaptured, getLastCapturedTime,
@@ -73,18 +74,17 @@ export function triggerXhrCapture(ctx: CaptureContext): void {
   }
 
   debugLog("Next button not available/disabled. Trying fallback trigger...");
-  const fallbackBtn = ctx.queryAllButtons().find((b) => {
-    if (b.id?.startsWith("ch-")) return false; // ignore own injected buttons
-    const t = b.textContent?.toLowerCase() || "";
-    return (
-      t.includes("cari") ||
-      t.includes("search") ||
-      t.includes("refresh") ||
-      !!b.querySelector(".pi-search") ||
-      !!b.querySelector(".pi-refresh") ||
-      !!b.querySelector(".pi-filter")
-    );
-  });
+  // The matcher is the pure search-button.ts — the one definition both
+  // worlds share. This adapter only collects the facts from the buttons
+  // the capture context hands it; the paginator-first eliciting above
+  // and the timing in interceptRequest stay MAIN-world business.
+  const fallbackBtn = ctx.queryAllButtons().find((b) =>
+    isPortalSearchButton({
+      id: b.id,
+      text: b.textContent,
+      iconClasses: SEARCH_BUTTON_ICON_CLASSES.filter((icon) => !!b.querySelector(`.${icon}`)),
+    }),
+  );
 
   if (fallbackBtn) {
     debugLog("Triggering fallback button:", fallbackBtn.textContent?.trim());

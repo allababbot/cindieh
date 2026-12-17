@@ -39,9 +39,14 @@ import {
   type GridPageRequest,
 } from "./reference-search";
 import { prepareNativeDownloadXhr, type PdfDownloadSession } from "./scraper-pdf";
+import type { ExtensionFilterState } from "./scraper-state";
 
-/** Filter state owned by the scraper, read fresh on every send(). */
-export type FilterState = Record<string, { value: unknown; matchMode: string }>;
+/**
+ * Filter state owned by the scraper, read fresh on every send().
+ * The canonical shape lives with the state holder (scraper-state.ts);
+ * this alias keeps the patches' own vocabulary for their readers.
+ */
+export type FilterState = ExtensionFilterState;
 
 /** Mutable surface being patched — `XMLHttpRequest.prototype` in production. */
 export interface XhrPrototypeTarget {
@@ -57,8 +62,12 @@ export interface XhrPatchesDeps {
   session: Pick<PdfDownloadSession, "beginProcessing">;
   /** Registers the early response listener on a native-download XHR. */
   wireNativeDownloadListener: (xhr: InterceptedXHR) => void;
-  /** Active filters, read fresh so SET_SERVER_FILTER changes take effect. */
-  getFilterState: () => FilterState;
+  /**
+   * A snapshot of the active filters, read fresh so SET_SERVER_FILTER
+   * changes take effect. A snapshot, never the holder's live record:
+   * injection reads entries for one send and owns none of them.
+   */
+  getFilterSnapshot: () => FilterState;
   /** Source of the page as currently rendered — capture fallback. */
   getPageSource: () => ExportSource | null;
   /** Source inferred from a request URL. */
@@ -257,7 +266,7 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
     xhrPrototype,
     session,
     wireNativeDownloadListener,
-    getFilterState,
+    getFilterSnapshot,
     getPageSource,
     inferSource,
     invoiceRowMap,
@@ -348,7 +357,7 @@ export function createXhrPatches(deps: XhrPatchesDeps): XhrPatches {
         if (isTargetApi && typeof body === "string") {
           try {
             finalBody = JSON.stringify(
-              injectFilters(JSON.parse(body) as Record<string, unknown>, getFilterState()),
+              injectFilters(JSON.parse(body) as Record<string, unknown>, getFilterSnapshot()),
             );
           } catch (e) {
             logError("Cindieh [Scraper]: Filter injection failed", e);

@@ -6,7 +6,7 @@
 // ============================================================
 
 import { isSupportedExportPage, isWithholdingPage } from "./page-context";
-import { getExportBtnEl, getExportDropdownBtnEl, getScrapeBtnEl } from "./button-state";
+import { setToolbarRunning } from "./ui";
 import { debugLog } from "./debug";
 import { failedItemsDetail } from "./scrape-result";
 import type { PageSurface } from "./page-surfaces";
@@ -17,22 +17,12 @@ let badgeEl: HTMLDivElement | null = null;
 let statsEl: HTMLDivElement | null = null;
 let isPanelRunning = false;
 
-type ExportButtonKind = "xlsx" | "csv" | "pdf" | "dropdown";
-
 export function getIdlePanelStatus(): string {
   return "Siap. Mulai ekspor dari toolbar.";
 }
 
 export function getToggledPanelVisibility(isCurrentlyVisible: boolean): boolean {
   return !isCurrentlyVisible;
-}
-
-export function getExportButtonLabel(kind: ExportButtonKind, isRunning: boolean): string {
-  if (isRunning) return "Berhenti";
-  if (kind === "xlsx") return "Ekspor XLSX";
-  if (kind === "csv") return "Ekspor CSV";
-  if (kind === "dropdown") return "Ekspor";
-  return "Unduh PDF";
 }
 
 interface FloatingElements {
@@ -168,37 +158,6 @@ function setIdlePanelContent(): void {
   setFailureList(undefined);
 }
 
-function getExportButtonIcon(kind: ExportButtonKind): string {
-  if (kind === "xlsx") return "pi pi-file-excel";
-  if (kind === "csv") return "pi pi-file";
-  return "pi pi-download";
-}
-
-function setExportButtonState(btn: HTMLButtonElement | null, kind: ExportButtonKind, isRunning: boolean): void {
-  if (!btn) return;
-  const icon = btn.querySelector(".p-button-icon") as HTMLElement | null;
-  if (icon) icon.className = `p-button-icon p-button-icon-left ${getExportButtonIcon(kind)} mr-1`;
-
-  const label = btn.querySelector(".p-button-label") as HTMLElement | null;
-  if (label) label.textContent = getExportButtonLabel(kind, isRunning);
-
-  btn.classList.toggle("ch-btn-danger", isRunning);
-}
-
-function setScrapeButtonState(isRunning: boolean): void {
-  const btn = getScrapeBtnEl();
-  if (!btn) return;
-  const icon = btn.querySelector(".p-button-icon") as HTMLElement | null;
-  if (icon) {
-    icon.className = `p-button-icon p-button-icon-left ${isRunning ? "pi pi-spin pi-spinner" : "pi pi-refresh"} mr-1`;
-  }
-  btn.classList.toggle("ch-btn-danger", isRunning);
-  btn.title = isRunning ? "Menghentikan scrape..." : "Scrape data dari sistem";
-  // The button is icon-only, so its accessible name is the aria-label; it moves
-  // with the title because "stop" and "start" are different actions.
-  btn.setAttribute("aria-label", btn.title);
-}
-
 /**
  * Show the floating stats panel by adding ch-panel-open to its container.
  * Called at the start of every operation to auto-show the panel.
@@ -219,13 +178,10 @@ export function updatePanelProgress(total: number, page: number, elapsed: string
   els.statTime.textContent = elapsed;
   els.statusText.textContent = status;
 
-  // Update button state based on page type
-  if (isWithholdingPage()) {
-    setExportButtonState(getExportBtnEl(), "pdf", true);
-  } else {
-    setExportButtonState(getExportDropdownBtnEl(), "dropdown", true);
-    setScrapeButtonState(true);
-  }
+  // The toolbar buttons' running state is the toolbar module's own
+  // painting (ui.ts setToolbarRunning): this panel reports progress and
+  // does not pick a button per grid kind.
+  setToolbarRunning(true);
 
   els.progressBar.style.width = `${Math.min(95, page * 10 || 5)}%`;
 }
@@ -271,14 +227,7 @@ export function updatePanelComplete(
     els.statusText.textContent = `${total} Data Berhasil`;
   }
 
-  if (isWithholdingPage()) {
-    // Restore single export button
-    setExportButtonState(getExportBtnEl(), "pdf", false);
-  } else {
-    // Restore export dropdown button
-    setExportButtonState(getExportDropdownBtnEl(), "dropdown", false);
-    setScrapeButtonState(false);
-  }
+  setToolbarRunning(false);
 
   els.progressBar.style.width = "100%";
 }
@@ -290,12 +239,7 @@ export function updatePanelError(message: string): void {
   els.statusText.textContent = `${message}`;
   setFailureList(undefined);
 
-  if (isWithholdingPage()) {
-    setExportButtonState(getExportBtnEl(), "pdf", false);
-  } else {
-    setExportButtonState(getExportDropdownBtnEl(), "dropdown", false);
-    setScrapeButtonState(false);
-  }
+  setToolbarRunning(false);
 }
 
 export function updatePanelIdle(): void {
@@ -304,12 +248,7 @@ export function updatePanelIdle(): void {
   setIdlePanelContent();
   statsEl.closest("#ch-floating-info-container")?.classList.remove("ch-panel-open");
 
-  if (isWithholdingPage()) {
-    setExportButtonState(getExportBtnEl(), "pdf", false);
-  } else {
-    setExportButtonState(getExportDropdownBtnEl(), "dropdown", false);
-    setScrapeButtonState(false);
-  }
+  setToolbarRunning(false);
 }
 
 /**

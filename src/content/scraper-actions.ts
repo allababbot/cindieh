@@ -9,7 +9,6 @@
 // injected via the `ctx` parameter so tests can stub them out.
 // ============================================================
 
-import { extractFilenameHintFromBody } from "./page-context";
 import type { ExportSource } from "./page-context";
 import { debugLog, debugError } from "./debug";
 import { sendScrapeComplete } from "./scrape-result-transfer";
@@ -25,14 +24,7 @@ import type { GridPage } from "./scraper-xhr";
 import { runItems, breakerTripped, type ItemFlow } from "./per-item";
 import type { OrchestrationContext } from "./scraper-context";
 import type { CapturedRequest } from "./scraper-types";
-import {
-  batchScope,
-  capturedPeriod,
-  capturedYear,
-  describeSweepFilters,
-  overridesForPeriod,
-  planPeriods,
-} from "./scrape-batch";
+import { describeSweepFilters, readCapturedGridRequest } from "./scrape-batch";
 import type { Sweep } from "./sweep";
 import { runPeriodSweep } from "./period-sweep";
 import {
@@ -379,6 +371,11 @@ export async function startScraping(
 
     const captured = await interceptRequest();
     if (ctx.isStopRequested()) return;
+    // One reading of the captured request (scrape-batch.ts): the scope
+    // verdict, the year, the plan, the per-period overrides and the
+    // filename hint are all derived from this single parse, so they
+    // cannot disagree about the same body.
+    const reading = readCapturedGridRequest(captured.rawBody, captured.source);
     const startTime = Date.now();
 
     const { step } = getPaginateConfig(captured.source);
@@ -398,13 +395,13 @@ export async function startScraping(
     // (ADR-0019, tools/README.md).
     if (sweeping) {
       debugLog(
-        `Sweep filters on ${captured.source}: ${describeSweepFilters(captured.rawBody, captured.source)}`,
+        `Sweep filters on ${captured.source}: ${describeSweepFilters(reading.filters)}`,
       );
     }
-    const scope = sweeping ? batchScope(captured.rawBody, captured.source) : null;
+    const scope = sweeping ? reading.scope : null;
     if (scope?.kind === "refused") throw new Error(scope.message);
 
-    const year = capturedYear(captured.rawBody, captured.source);
+    const year = reading.year;
     // A resume says which year its kept rows came from. The grid's year filter
     // is what decides which year a period code READS as, so a filter that moved
     // since the stop would put two years in one file — refuse instead of
@@ -421,9 +418,9 @@ export async function startScraping(
     // because a period value invented anywhere but the portal's own request is a
     // period the portal has never heard of (ADR-0018).
     const periods = resume
-      ? planPeriods(capturedPeriod(captured.rawBody, captured.source) ?? "").filter((code) => resume.includes(code))
+      ? reading.resumedPlan(resume)
       : options.batchMonths
-        ? planPeriods(capturedPeriod(captured.rawBody, captured.source) ?? "", options.batchMonths)
+        ? reading.plan(options.batchMonths)
         : [];
 
     if (resume && periods.length === 0) {
@@ -445,19 +442,21 @@ export async function startScraping(
     if (periods.length > 0) {
       const sweep = await runPeriodSweep({
         captured,
+        reading,
         periods,
         rows: accumulator,
         ctx,
         startedAt: startTime,
-        // `overridesForPeriod` throws when the request carries no period filter
-        // — the case where a "batch" would silently re-scrape one month twelve
-        // times. The scope guard above refuses that before this loop is entered.
+        // The reading's overrides throw when the request carries no period
+        // filter — the case where a "batch" would silently re-scrape one
+        // month twelve times. The scope guard above refuses that before
+        // this loop is entered.
         fetchPeriod: (period) =>
           scrapePaginated(
             captured,
             step,
             ctx,
-            overridesForPeriod(captured.rawBody, period, 0, step, captured.source),
+            reading.overridesForPeriod(period, 0, step),
             accumulator,
           ),
       });
@@ -491,7 +490,7 @@ export async function startScraping(
 
     debugLog(`✅ Complete: ${allData.length} records in ${totalElapsed}`);
 
-    let filenameHint = extractFilenameHintFromBody(captured.rawBody, captured.source) || "";
+    let filenameHint = reading.filenameHint;
 
     if (!filenameHint && captured.source.startsWith("PPH_21_")) {
       filenameHint = ctx.getMasaPajakFromDOM();
@@ -505,7 +504,7 @@ export async function startScraping(
     // Falls back to the month hint when the request carries no year filter,
     // which is still honest.
     if (sweeping) {
-      filenameHint = capturedYear(captured.rawBody, captured.source) || filenameHint;
+      filenameHint = reading.year || filenameHint;
       debugLog("Batch filename hint (year):", filenameHint);
     }
 

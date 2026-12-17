@@ -21,12 +21,11 @@
 // ============================================================
 
 import type { ComparisonResult } from "./comparer";
-import { downloadXLSXFile, downloadCSVFile, resultNumberFormats } from "./exporter";
+import { exportResultSheet } from "./result-export";
 import {
   buildComparisonExportRows,
   COMPARISON_EXPORT_BASENAME,
   RESULT_EXPORT_LABELS,
-  resultExportFilename,
   type ResultExportFormat,
 } from "./comparer-export";
 import { comparerSheetColumns, comparisonColumns } from "./result-columns";
@@ -40,7 +39,6 @@ import {
   buildResultRow,
   buildStatusFilterMenu,
   makeRowInteractive,
-  reportResultExportFailure,
   PAGE_SIZE,
   type StatusFilterMenu,
 } from "./result-grid-view";
@@ -48,8 +46,8 @@ import {
   currentGridLabel,
   RETIRED_REQUEST_NOTICE,
   scrapeForPanel,
-  searchReference,
 } from "./ui-panel";
+import { searchReferenceFromPanel } from "./reference-search-ui";
 import { debugLog } from "./debug";
 import {
   applyComparerDefaults,
@@ -649,18 +647,17 @@ export function createComparerView(deps: ComparerViewDeps): ComparerView {
 
     if (session.results.length === 0) return;
 
-    const rows = buildComparisonExportRows(session.results, session.refLainEnabled);
-    const filename = resultExportFilename(COMPARISON_EXPORT_BASENAME, format);
-    // CSV is hand-rolled and synchronous: no chunk load, so no failure to report.
-    if (format === "csv") {
-      downloadCSVFile(rows, filename);
-      return;
-    }
-    // The amount columns' positions come from the same schema the rows do, so a
-    // new sheet-only column cannot shift the formats one column left.
-    void downloadXLSXFile(rows, filename, "Perbandingan", {
-      numberFormats: resultNumberFormats(comparerSheetColumns(session.refLainEnabled)),
-    }).catch((err: unknown) => reportResultExportFailure(err, status));
+    // The seam (result-export.ts) owns the filename, the schema-derived
+    // formats, the CSV/XLSX choice, the lazy chunk load and the failure
+    // sentence; this tab keeps only its guard, its rows and its basename.
+    void exportResultSheet({
+      rows: buildComparisonExportRows(session.results, session.refLainEnabled),
+      columns: comparerSheetColumns(session.refLainEnabled),
+      basename: COMPARISON_EXPORT_BASENAME,
+      format,
+      sheetName: "Perbandingan",
+      statusLine: status,
+    });
   }
 
   const view: ComparerView = {
@@ -692,7 +689,7 @@ export function createComparerView(deps: ComparerViewDeps): ComparerView {
 export const comparerView: ComparerView = createComparerView({
   run: runLifecycle,
   scrape: scrapeForPanel,
-  searchReference,
+  searchReference: searchReferenceFromPanel,
   gridLabel: currentGridLabel,
   // A Referensi identifies a row only where the seller filed the invoice:
   // PPN Keluaran. On PPN Masukan it is the seller's, and the Retur grids have
