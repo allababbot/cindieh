@@ -139,6 +139,42 @@ describe("injectMultiInvoiceFilter / removeMultiInvoiceFilter (DOM)", () => {
     doc.buttons = [resetBtn];
   }
 
+  /**
+   * The redesigned toolbar's Filter button — label plus the active-filter
+   * badge ("Filter 3") — which replaced the reset-filter button, so there is
+   * no "Setel Ulang Filter" button left on the page to anchor on.
+   */
+  function setupNewFilterButton(label = "Filter 3"): FakeEl {
+    const toolbar = doc.createElement("div");
+    const filterBtn = doc.createElement("button");
+    filterBtn.textContent = label;
+    toolbar.appendChild(filterBtn);
+    doc.body.appendChild(toolbar);
+    doc.buttons = [filterBtn];
+    return filterBtn;
+  }
+
+  /**
+   * The redesigned page's FILTER BAWAAN bar: a label and the default-filter
+   * chips on the left, a long empty stretch on the right. The fake's
+   * `textContent` is set per element the way a real ancestor's aggregated
+   * text would read.
+   */
+  function setupFilterBarRow(): FakeEl {
+    const row = doc.createElement("div");
+    row.textContent = "FILTER BAWAAN: Masa Pajak: Desember";
+    row.rect = { top: 80, bottom: 124, height: 44, left: 0, right: 1700, width: 1700 };
+    const label = doc.createElement("span");
+    label.textContent = "FILTER BAWAAN:";
+    label.rect = { top: 94, bottom: 110, height: 16, left: 200, right: 340, width: 140 };
+    const chip = doc.createElement("span");
+    chip.textContent = "Masa Pajak: Desember";
+    row.appendChild(label);
+    row.appendChild(chip);
+    doc.body.appendChild(row);
+    return row;
+  }
+
   it("injects toggle + panel and registers one listener per document/window hook on efaktur pages", () => {
     setupAnchor();
     injectMultiInvoiceFilter();
@@ -226,6 +262,52 @@ describe("injectMultiInvoiceFilter / removeMultiInvoiceFilter (DOM)", () => {
     expect(doc.getElementById("ch-multi-invoice-toggle")).toBeNull();
     expect(doc.getElementById("ch-multi-invoice-filter")).toBeNull();
     expect(doc.listenerCount("click")).toBe(0);
+  });
+
+  it("injects beside the redesigned toolbar's Filter button when the reset button is gone", () => {
+    // The portal redesign dropped the reset-filter button: the Filter button
+    // (with its active-filter badge) at the right end of the toolbar is the
+    // anchor that is left. On the Retur grids there is no Referensi container
+    // to hang off either, so this button is the only anchor there is.
+    const filterBtn = setupNewFilterButton();
+
+    injectMultiInvoiceFilter();
+
+    const toggle = doc.getElementById("ch-multi-invoice-toggle");
+    expect(toggle).not.toBeNull();
+    const siblings = filterBtn.parentElement!.children;
+    expect(siblings.indexOf(toggle!)).toBe(siblings.indexOf(filterBtn) + 1);
+  });
+
+  it("injects the toggle at the right end of the FILTER BAWAAN bar when there is no Referensi container", () => {
+    // The bar's right stretch is empty (the chips end halfway), so the toggle
+    // belongs there — pushed right — rather than squeezed between the
+    // toolbar's Filter and Atur Kolom buttons.
+    const row = setupFilterBarRow();
+
+    injectMultiInvoiceFilter();
+
+    const toggle = doc.getElementById("ch-multi-invoice-toggle")!;
+    expect(toggle).not.toBeNull();
+    expect(toggle.parentElement).toBe(row);
+    expect(row.children[row.children.length - 1]).toBe(toggle);
+    expect(toggle.style.marginLeft).toBe("auto");
+    expect(toggle.style.float).toBe("right");
+    expect(doc.getElementById("ch-multi-invoice-filter")).not.toBeNull();
+  });
+
+  it("lands after the Referensi container inside the FILTER BAWAAN bar", () => {
+    vi.mocked(hasReferenceFilter).mockReturnValue(true);
+    const row = setupFilterBarRow();
+
+    injectToolbarFilter();
+    injectMultiInvoiceFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container")!;
+    const toggle = doc.getElementById("ch-multi-invoice-toggle")!;
+    expect(container.parentElement).toBe(row);
+    expect(toggle.parentElement).toBe(row);
+    expect(row.children.indexOf(toggle)).toBe(row.children.indexOf(container) + 1);
   });
 
   it("opens/closes the panel when the toggle is clicked (CSS hides it initially)", () => {
@@ -473,6 +555,39 @@ describe("injectToolbarFilter (DOM)", () => {
     return btn;
   }
 
+  /**
+   * The redesigned toolbar's Filter button — label plus the active-filter
+   * badge ("Filter 3") — which replaced the reset-filter button. The fake's
+   * `textContent` is the aggregated label a real button's would read as.
+   */
+  function portalFilterButton(label = "Filter 3"): FakeEl {
+    const btn = doc.createElement("button");
+    btn.textContent = label;
+    doc.body.appendChild(btn);
+    doc.buttons = [btn];
+    return btn;
+  }
+
+  /**
+   * The redesigned page's FILTER BAWAAN bar: label + default-filter chips on
+   * the left, a long empty stretch on the right. Each element's `textContent`
+   * is set the way a real ancestor's aggregated text would read.
+   */
+  function portalFilterBarRow(): FakeEl {
+    const row = doc.createElement("div");
+    row.textContent = "FILTER BAWAAN: Masa Pajak: Desember";
+    row.rect = { top: 80, bottom: 124, height: 44, left: 0, right: 1700, width: 1700 };
+    const label = doc.createElement("span");
+    label.textContent = "FILTER BAWAAN:";
+    label.rect = { top: 94, bottom: 110, height: 16, left: 200, right: 340, width: 140 };
+    const chip = doc.createElement("span");
+    chip.textContent = "Masa Pajak: Desember";
+    row.appendChild(label);
+    row.appendChild(chip);
+    doc.body.appendChild(row);
+    return row;
+  }
+
   beforeEach(() => {
     doc = stubFakeDom().doc;
     vi.mocked(hasReferenceFilter).mockReturnValue(true);
@@ -523,6 +638,172 @@ describe("injectToolbarFilter (DOM)", () => {
     injectToolbarFilter();
 
     expect(doc.getElementById("ch-toolbar-filter-reference")).not.toBeNull();
+  });
+
+  it("lands the search box after the redesigned toolbar's Filter button when the reset button is gone", () => {
+    const anchor = portalFilterButton();
+
+    injectToolbarFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container");
+    expect(container).not.toBeNull();
+    const siblings = anchor.parentElement!.children;
+    expect(siblings.indexOf(container!)).toBe(siblings.indexOf(anchor) + 1);
+    expect(doc.getElementById("ch-toolbar-filter-reference")).not.toBeNull();
+  });
+
+  it("finds the Filter button by its accessible name when the label carries no text", () => {
+    const btn = doc.createElement("button");
+    const icon = doc.createElement("span");
+    icon.className = "pi pi-filter";
+    btn.appendChild(icon);
+    btn.setAttribute("aria-label", "Filter");
+    doc.body.appendChild(btn);
+    doc.buttons = [btn];
+
+    injectToolbarFilter();
+
+    expect(doc.getElementById("ch-toolbar-filter-reference")).not.toBeNull();
+  });
+
+  it("falls back to the Atur Kolom button when neither the reset nor the Filter button is there", () => {
+    const anchor = portalFilterButton("Atur Kolom");
+
+    injectToolbarFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container");
+    expect(container).not.toBeNull();
+    const siblings = anchor.parentElement!.children;
+    expect(siblings.indexOf(container!)).toBe(siblings.indexOf(anchor) + 1);
+  });
+
+  it("finds the Atur Kolom button by its accessible name when the label carries no text", () => {
+    const btn = doc.createElement("button");
+    btn.setAttribute("aria-label", "Atur Kolom");
+    doc.body.appendChild(btn);
+    doc.buttons = [btn];
+
+    injectToolbarFilter();
+
+    expect(doc.getElementById("ch-toolbar-filter-reference")).not.toBeNull();
+  });
+
+  it("still anchors on the Filter button when it reports no offset parent", () => {
+    // A fixed-position button reads a null offsetParent in a real browser;
+    // that must not make the only Filter button on the page invisible to the
+    // ladder (the visibility preference only chooses BETWEEN matches).
+    const anchor = portalFilterButton();
+    Object.assign(anchor, { offsetParent: null });
+
+    injectToolbarFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container");
+    expect(container).not.toBeNull();
+    const siblings = anchor.parentElement!.children;
+    expect(siblings.indexOf(container!)).toBe(siblings.indexOf(anchor) + 1);
+  });
+
+  it("lands at the right end of the FILTER BAWAAN bar, in its empty stretch", () => {
+    const row = portalFilterBarRow();
+
+    injectToolbarFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container")!;
+    expect(container).not.toBeNull();
+    expect(container.parentElement).toBe(row);
+    expect(row.children[row.children.length - 1]).toBe(container);
+    expect(container.style.marginLeft).toBe("auto");
+    expect(container.style.float).toBe("right");
+    expect(doc.getElementById("ch-toolbar-filter-reference")).not.toBeNull();
+  });
+
+  it("prefers the FILTER BAWAAN bar over a reset button when both are there", () => {
+    const anchor = portalResetButton();
+    const row = portalFilterBarRow();
+
+    injectToolbarFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container")!;
+    expect(container.parentElement).toBe(row);
+    expect(anchor.parentElement!.children.indexOf(container)).toBe(-1);
+  });
+
+  it("prefers the visible FILTER BAWAAN bar over a hidden SPA copy", () => {
+    const hidden = portalFilterBarRow();
+    (hidden as unknown as { offsetParent: null }).offsetParent = null;
+    (hidden.children[0] as unknown as { offsetParent: null }).offsetParent = null;
+    const visible = portalFilterBarRow();
+
+    injectToolbarFilter();
+
+    expect(doc.getElementById("ch-toolbar-filter-container")!.parentElement).toBe(visible);
+  });
+
+  it("stops climbing at a container taller than the one-line bar", () => {
+    // A card holds the title and both toolbar rows, so it is much taller than
+    // the FILTER BAWAAN line; appending there would put the box in the wrong
+    // place.
+    const card = doc.createElement("div");
+    card.rect = { top: 40, bottom: 260, height: 220, left: 0, right: 1700, width: 1700 };
+    const row = doc.createElement("div");
+    row.textContent = "FILTER BAWAAN: Masa Pajak: Desember";
+    row.rect = { top: 80, bottom: 124, height: 44, left: 0, right: 1700, width: 1700 };
+    const label = doc.createElement("span");
+    label.textContent = "FILTER BAWAAN:";
+    label.rect = { top: 94, bottom: 110, height: 16, left: 200, right: 340, width: 140 };
+    row.appendChild(label);
+    card.appendChild(row);
+    doc.body.appendChild(card);
+
+    injectToolbarFilter();
+
+    expect(doc.getElementById("ch-toolbar-filter-container")!.parentElement).toBe(row);
+  });
+
+  it("falls back to label text when the bar has no layout geometry yet", () => {
+    const row = doc.createElement("div");
+    row.textContent = "FILTER BAWAAN: Masa Pajak: Desember";
+    const label = doc.createElement("span");
+    label.textContent = "FILTER BAWAAN:";
+    row.appendChild(label);
+    doc.body.appendChild(row);
+
+    injectToolbarFilter();
+
+    expect(doc.getElementById("ch-toolbar-filter-container")!.parentElement).toBe(row);
+  });
+
+  it("climbs from the chips wrapper to the full-width toolbar row", () => {
+    // The page in the field: the toolbar row holds the left icon buttons,
+    // then an inner wrapper with the label and chips; the empty right stretch
+    // belongs to the OUTER row. Stopping at the inner wrapper again would put
+    // the controls right next to the chips instead of the right edge.
+    const row = doc.createElement("div");
+    row.rect = { top: 80, bottom: 124, height: 44, left: 0, right: 1700, width: 1700 };
+    const iconBtn = doc.createElement("button");
+    iconBtn.textContent = "Pilih semua";
+    const inner = doc.createElement("div");
+    inner.rect = { top: 86, bottom: 118, height: 32, left: 190, right: 900, width: 710 };
+    const label = doc.createElement("span");
+    label.textContent = "FILTER BAWAAN:";
+    label.rect = { top: 95, bottom: 111, height: 16, left: 200, right: 340, width: 140 };
+    const chip = doc.createElement("span");
+    chip.textContent = "Masa Pajak: Desember";
+    inner.appendChild(label);
+    inner.appendChild(chip);
+    row.appendChild(iconBtn);
+    row.appendChild(inner);
+    const card = doc.createElement("div");
+    card.rect = { top: 40, bottom: 260, height: 220, left: 0, right: 1700, width: 1700 };
+    card.appendChild(row);
+    doc.body.appendChild(card);
+    doc.buttons = [iconBtn];
+
+    injectToolbarFilter();
+
+    const container = doc.getElementById("ch-toolbar-filter-container")!;
+    expect(container.parentElement).toBe(row);
+    expect(row.children[row.children.length - 1]).toBe(container);
   });
 
   it("does nothing on a page with no Referensi column (a Retur grid)", () => {

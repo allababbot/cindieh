@@ -49,6 +49,12 @@ export class FakeEl {
   inert = false;
   placeholder = "";
   textContent = "";
+  /**
+   * Optional layout rect. A real `getBoundingClientRect()` runs layout, which
+   * the fake has none of; tests that need the FILTER BAWAAN row's one-line
+   * geometry set it explicitly. Absent, the rect stays all zeros.
+   */
+  rect: { top: number; right: number; bottom: number; left: number; width: number; height: number } | null = null;
   children: FakeEl[] = [];
   listeners: Record<string, FakeListener[]> = {};
   attributes: Record<string, string> = {};
@@ -262,7 +268,7 @@ export class FakeEl {
     width: number;
     height: number;
   } {
-    return { bottom: 0, left: 0, top: 0, right: 0, width: 0, height: 0 };
+    return this.rect ?? { bottom: 0, left: 0, top: 0, right: 0, width: 0, height: 0 };
   }
 
   /**
@@ -282,6 +288,12 @@ export class FakeEl {
   }
 
   matches(sel: string): boolean {
+    return sel.split(",").some((part) => this.matchesSimple(part.trim()));
+  }
+
+  /** One comma-free simple selector: `#id`, `.class`, a tag name or `*`. */
+  private matchesSimple(sel: string): boolean {
+    if (sel === "*") return true;
     if (sel.startsWith("#")) return this.id === sel.slice(1);
     if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
     return this.tagName.toLowerCase() === sel.toLowerCase();
@@ -357,7 +369,11 @@ export class FakeDoc {
   }
 
   querySelectorAll(sel: string): FakeEl[] {
-    return sel === "button" ? this.buttons : [];
+    // Buttons come from `doc.buttons` because many tests register an anchor
+    // without attaching it to the tree. Every other selector walks the tree,
+    // which is what the FILTER BAWAAN bar lookup reads its label through.
+    if (sel === "button") return this.buttons;
+    return [...this.body.querySelectorAll(sel), ...this.head.querySelectorAll(sel)];
   }
 
   /** Subtree lookup over body/head; returns null when the stub has no match. */

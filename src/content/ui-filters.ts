@@ -169,6 +169,147 @@ export const gridFilterSurface: PageSurface = {
   repaintedOnRender: true,
 };
 
+// ── Toolbar anchor ──────────────────────────────────────
+// Both toolbar filters hang off ONE portal button, so the lookup is one
+// helper instead of two copies that can drift apart. The old layout's button
+// was the reset-filter button ("Setel Ulang Filter", `pi-filter-slash`) and
+// the search box landed after it, the No. Faktur toggle after that. The
+// redesign that landed on the e-invoice grids (December 2026) removed that
+// button: filter management moved behind a "Filter" button at the right end
+// of the action toolbar, carrying a badge with the number of active (default)
+// filters — "Filter 3" — followed only by "Atur Kolom". With no reset button
+// left to find, both attempts returned "not ready" forever and the two
+// controls simply never appeared. The ladder below keeps every old answer
+// first (a page still on the old layout is unchanged) and then falls to the
+// buttons the new toolbar actually has, in the order they stand there.
+
+/** A button's visible label, whitespace-collapsed: "Filter 3" for the badge button. */
+function buttonLabel(button: HTMLButtonElement): string {
+  return (button.textContent ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+/**
+ * The redesigned toolbar's Filter button. The label is matched WHOLE —
+ * "filter" plus the optional badge count ("Filter", "Filter3") — not by a
+ * substring hint, so a button that merely mentions filtering does not qualify;
+ * the accessible name counts too, for an icon-only rendering. Cindieh's own
+ * buttons never qualify: the No. Faktur toggle carries a `pi-filter` icon of
+ * its own and must not become the anchor the search box then hangs off.
+ */
+function isPortalFilterButton(button: HTMLButtonElement): boolean {
+  if (button.id.startsWith("ch-")) return false;
+  if (/^filter\s*\d*$/.test(buttonLabel(button))) return true;
+  const name = button.getAttribute("aria-label") || button.title || button.getAttribute("ptooltip") || "";
+  return name.trim().toLowerCase() === "filter";
+}
+
+/** The "Atur Kolom" button: the last button of the new toolbar row, and the anchor of last resort. */
+function isAturKolomButton(button: HTMLButtonElement): boolean {
+  if (button.id.startsWith("ch-")) return false;
+  if (buttonLabel(button).includes("atur kolom")) return true;
+  return (button.getAttribute("aria-label") ?? "").trim().toLowerCase() === "atur kolom";
+}
+
+/**
+ * The one portal button both toolbar filters sit beside. Old layout first —
+ * the reset-filter button by tooltip, by icon, by its `ct-ovw` class — then
+ * the redesigned toolbar's Filter button (preferring a visible one, since a
+ * hidden filter popup later in the document can carry the same label), then
+ * Atur Kolom, which stands in that same row whatever the Filter button is
+ * renamed to next.
+ */
+function findToolbarFilterAnchor(): HTMLButtonElement | null {
+  const buttons = Array.from(document.querySelectorAll("button"));
+  const resetButton =
+    buttons.find((b) => b.getAttribute("ptooltip") === "Setel Ulang Filter") ||
+    buttons.find((b) => b.querySelector(".pi-filter-slash")) ||
+    buttons.find(
+      (b) =>
+        (b.className.includes("ct-ovw-btn-mini-cancel") || b.className.includes("ct-ovw-btn-mini")) &&
+        (b.querySelector(".pi-filter-slash") || b.querySelector(".pi-refresh")),
+    );
+  if (resetButton) return resetButton;
+
+  const filterButtons = buttons.filter(isPortalFilterButton);
+  const visibleFilter = filterButtons.find((b) => b.offsetParent !== null);
+  if (visibleFilter) return visibleFilter;
+  if (filterButtons[0]) return filterButtons[0];
+
+  return buttons.find(isAturKolomButton) ?? null;
+}
+
+// ── FILTER BAWAAN bar ──────────────────────────────────
+// The redesigned e-invoice grids show a "FILTER BAWAAN" row under the action
+// toolbar: a label and default-filter chips on the left, and a long stretch
+// of empty space on the right (below the Filter / Atur Kolom buttons). That
+// empty stretch is where the toolbar filters belong — not squeezed between
+// the portal's own buttons. The row is found by its label text and climbed
+// by ONE-LINE GEOMETRY: the toolbar row holds the left icon buttons before
+// the label, then a content-wide wrapper around the label and chips, so
+// stopping at the first wrapper leaves the controls beside the chips rather
+// than at the right edge. Whatever ancestor still measures as a single line
+// with the label is part of the row; the card above it (title + toolbar) is
+// several lines tall and stops the climb.
+
+/** Elements a "FILTER BAWAAN" label can sit on. */
+const FILTER_BAR_LABEL_ELEMENTS = "span, div, p, label";
+
+/** The bar row cannot be taller than this fraction of the label's own line, or this floor. */
+const FILTER_BAR_ROW_HEIGHT_FACTOR = 4;
+const FILTER_BAR_ROW_MIN_HEIGHT_PX = 64;
+
+/**
+ * Whether `parent` is still the one-line toolbar row around `labelRect` (the
+ * label itself, its chips wrapper, the full action row) rather than a card or
+ * page section holding more rows. Without layout geometry (hidden copy or a
+ * bare test stub) the label text opening the ancestor's text is the fallback.
+ */
+function isFilterBarLine(parent: HTMLElement, labelRect: DOMRect): boolean {
+  const parentRect = parent.getBoundingClientRect();
+  if (labelRect.height <= 0 || parentRect.height <= 0) {
+    return (parent.textContent ?? "").trim().toLowerCase().startsWith("filter bawaan");
+  }
+  const maxHeight = Math.max(
+    labelRect.height * FILTER_BAR_ROW_HEIGHT_FACTOR,
+    FILTER_BAR_ROW_MIN_HEIGHT_PX,
+  );
+  const slack = Math.max(labelRect.height * 2, 24);
+  return (
+    parentRect.height <= maxHeight &&
+    parentRect.top >= labelRect.top - slack &&
+    parentRect.bottom <= labelRect.bottom + slack
+  );
+}
+
+/**
+ * The `FILTER BAWAAN` bar row, or null on a page without one. A visible row
+ * wins over hidden copies the SPA may have left behind; within the bar, the
+ * LAST matching element in document order is the label itself (an ancestor's
+ * aggregated text starts the same way).
+ */
+function findDefaultFilterBar(): HTMLElement | null {
+  const candidates = Array.from(document.querySelectorAll(FILTER_BAR_LABEL_ELEMENTS)).filter(
+    (el) => ((el as HTMLElement).textContent ?? "").trim().toLowerCase().startsWith("filter bawaan"),
+  ) as HTMLElement[];
+  if (candidates.length === 0) return null;
+
+  const visible = candidates.filter((el) => el.offsetParent !== null);
+  const pool = visible.length > 0 ? visible : candidates;
+
+  let row = pool[pool.length - 1];
+  const labelRect = row.getBoundingClientRect();
+  while (
+    row.parentElement &&
+    row.parentElement !== document.body &&
+    row.parentElement !== document.documentElement
+  ) {
+    const parent = row.parentElement;
+    if (!isFilterBarLine(parent, labelRect)) break;
+    row = parent;
+  }
+  return row;
+}
+
 /**
  * One round of the toolbar search box: its guards, its anchor lookup, its
  * paint. The answer it gives is the readiness question the loop owns — `false`
@@ -178,25 +319,23 @@ function attemptToolbarFilter(): boolean {
   if (!hasReferenceFilter()) return true;
   if (document.getElementById("ch-toolbar-filter-reference")) return true;
 
-  const buttons = Array.from(document.querySelectorAll("button"));
-  let anchor =
-    buttons.find((b) => b.getAttribute("ptooltip") === "Setel Ulang Filter") ||
-    buttons.find((b) => b.querySelector(".pi-filter-slash")) ||
-    buttons.find(
-      (b) =>
-        (b.className.includes("ct-ovw-btn-mini-cancel") || b.className.includes("ct-ovw-btn-mini")) &&
-        (b.querySelector(".pi-filter-slash") || b.querySelector(".pi-refresh")),
-    );
-
-  if (!anchor) return false;
+  // The FILTER BAWAAN bar is the first choice (its empty right stretch);
+  // only a page without one falls back to the portal button anchor.
+  const bar = findDefaultFilterBar();
+  const anchor = bar ? null : findToolbarFilterAnchor();
+  if (!bar && !anchor) return false;
 
   const container = document.createElement("div");
   container.id = "ch-toolbar-filter-container";
   Object.assign(container.style, {
     display: "inline-block",
-    marginLeft: "0.5rem",
+    marginLeft: bar ? "auto" : "0.5rem",
     verticalAlign: "middle",
   });
+  // `margin-left: auto` pushes a flex item right; `float` does the same in a
+  // plain block row (and is ignored on a flex/grid item), so the box lands in
+  // the bar's empty right stretch either way.
+  if (bar) container.style.float = "right";
 
   const group = document.createElement("div");
   group.className = "p-inputgroup";
@@ -220,7 +359,12 @@ function attemptToolbarFilter(): boolean {
   group.appendChild(input);
   container.appendChild(group);
 
-  anchor.insertAdjacentElement("afterend", container);
+  if (bar) {
+    // `margin-left: auto` pushes the box to the bar's empty right edge.
+    bar.appendChild(container);
+  } else {
+    anchor!.insertAdjacentElement("afterend", container);
+  }
   return true;
 }
 
@@ -333,11 +477,13 @@ function attemptMultiInvoiceFilter(): boolean {
   }
   if (hasToggle && hasPanel) return true;
 
-  const anchor =
-    document.getElementById("ch-toolbar-filter-container") ||
-    Array.from(document.querySelectorAll("button")).find(
-      (b) => b.getAttribute("ptooltip") === "Setel Ulang Filter" || !!b.querySelector(".pi-filter-slash"),
-    );
+  // Where the toggle lands: after the toolbar Referensi box when that box is
+  // already on the page (it carries the push-right margin for the pair), else
+  // in the FILTER BAWAAN bar's empty right stretch (the toggle itself then
+  // takes the auto margin), else after the portal toolbar button.
+  const toolbarFilterContainer = document.getElementById("ch-toolbar-filter-container");
+  const bar = toolbarFilterContainer ? null : findDefaultFilterBar();
+  const anchor = toolbarFilterContainer ?? bar ?? findToolbarFilterAnchor();
 
   if (!anchor) return false;
 
@@ -346,7 +492,8 @@ function attemptMultiInvoiceFilter(): boolean {
   toggleBtn.type = "button";
   toggleBtn.className = "ch-multi-invoice-toggle";
   toggleBtn.title = "Filter berdasarkan No. Faktur (multi)";
-  toggleBtn.style.marginLeft = "8px";
+  toggleBtn.style.marginLeft = bar ? "auto" : "8px";
+  if (bar) toggleBtn.style.float = "right";
   multiInvoiceToggle = toggleBtn;
   const toggleIcon = document.createElement("i");
   toggleIcon.className = "pi pi-filter";
@@ -438,11 +585,17 @@ function attemptMultiInvoiceFilter(): boolean {
   window.addEventListener("scroll", handleWinScroll, { passive: true });
   window.addEventListener("resize", handleWinResize, { passive: true });
 
-  const parent = anchor.parentElement;
-  if (!parent) return true;
+  if (anchor === bar) {
+    // Alone in the FILTER BAWAAN bar (the Retur grids): appended at the end,
+    // where its auto margin carries it to the right edge.
+    anchor.appendChild(toggleBtn);
+  } else {
+    const parent = anchor.parentElement;
+    if (!parent) return true;
 
-  // Insert the toggle button next to the anchor
-  parent.insertBefore(toggleBtn, anchor.nextSibling);
+    // Insert the toggle button next to the anchor
+    parent.insertBefore(toggleBtn, anchor.nextSibling);
+  }
 
   // Append the panel directly to body — no position mutation on Coretax elements
   document.body.appendChild(multiInvoicePanel);
